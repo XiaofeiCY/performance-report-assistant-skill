@@ -114,6 +114,36 @@ def composer_empty(control: Control) -> bool:
     )
 
 
+INTERACTIVE_ROLES = frozenset({"button", "editor", "search"})
+CONTROL_SAMPLE_LIMIT = 200
+
+
+def control_diagnostics(controls: list[Control]) -> dict[str, Any]:
+    """Desensitized control diagnostics: total count, per-role counts, and a
+    bounded deduplicated sample of (role, bounds, enabled). Control names,
+    values, and any text are never recorded."""
+    role_counts: dict[str, int] = {}
+    for control in controls:
+        role_counts[control.role] = role_counts.get(control.role, 0) + 1
+    seen: set[tuple[str, tuple[int, int, int, int], bool]] = set()
+    sample: list[dict[str, Any]] = []
+    for control in controls:
+        key = (control.role, control.box, control.enabled)
+        if key in seen:
+            continue
+        seen.add(key)
+        sample.append({"role": control.role, "bounds": control.box, "enabled": control.enabled})
+        if len(sample) >= CONTROL_SAMPLE_LIMIT:
+            break
+    return {
+        "control_total": len(controls),
+        "role_counts": role_counts,
+        "sample_limit": CONTROL_SAMPLE_LIMIT,
+        "sample_size": len(sample),
+        "control_sample": sample,
+    }
+
+
 def marker_first(text: str, fingerprint: str) -> bool:
     lines = text.strip().splitlines()
     return bool(lines) and lines[0].strip() in {
@@ -152,6 +182,8 @@ class AssistantRun:
         self.args = args
         self.deadline = time.monotonic() + args.global_budget_seconds
         self.stage = "preflight"
+        self.visual_fail = None
+        self.visual_only = False
 
     def step(self, stage: str) -> None:
         self.stage = stage
@@ -189,26 +221,57 @@ class AssistantRun:
             raise AssistantError("控件位置超出目标窗口")
         self.desktop.click(window, current)
 
-    @staticmethod
-    def assistant_identity(window: Window, controls: list[Control]) -> bool:
+    def assistant_identity(self, window: Window, controls: list[Control]) -> bool:
         left, top, right, bottom = window.box
         names = {"智能助理", "智能助理大圆"}
         title = label(window.title)
         if title in {"企业微信", "wecom"}:
             return False
-        return title in names | {"大圆"} or any(
+        return title in self.desktop.assistant_titles or any(
             c.role in {"heading", "text"} and c.named(names) and inside(c.box, window.box)
             and c.box[0] < left + (right - left) // 4 and c.box[1] < top + (bottom - top) // 5
             for c in controls
         )
 
-    @classmethod
-    def assistant_page(cls, window: Window, controls: list[Control]) -> bool:
-        return (
-            cls.assistant_identity(window, controls)
-            and len(new_chat_controls(window, controls)) == 1
-            and len(composer_controls(window, controls)) == 1
-        )
+    def assistant_page(self, window: Window, controls: list[Control]) -> bool:
+        if not self.assistant_identity(window, controls):
+            self.trace.log(stage=self.stage, method="assistant_page", status="identity_failed",
+                           **control_diagnostics(controls))
+            return False
+        new_chats = new_chat_controls(window, controls)
+        composers = composer_controls(window, controls)
+        diagnostics = control_diagnostics(controls)
+        diagnostics["new_chat_targets"] = len(new_chats)
+        diagnostics["composer_targets"] = len(composers)
+        if len(new_chats) == 1 and len(composers) == 1:
+            self.visual_fail = None
+            self.visual_only = False
+            self.trace.log(stage=self.stage, method="assistant_page", status="native_verified",
+                           **diagnostics)
+            return True
+        if new_chats or composers or any(c.role in INTERACTIVE_ROLES for c in controls):
+            self.trace.log(stage=self.stage, method="assistant_page", status="visual_skipped",
+                           reason="存在原生交互控件或部分目标，无法排除交互风险",
+                           **diagnostics)
+            return False
+        current = self.desktop.foreground()
+        if current is None or not same_window(window, current) or window.box != current.box:
+            self.trace.log(stage=self.stage, method="assistant_page", status="visual_skipped",
+                           reason="目标窗口未保持前台或位置发生变化", **diagnostics)
+            return False
+        verified = self.desktop.visual_assistant_page(window)
+        if verified is None:
+            self.trace.log(stage=self.stage, method="assistant_page", status="visual_unsupported",
+                           **diagnostics)
+            return False
+        ok, counts = verified
+        self.visual_fail = None if ok else counts
+        self.visual_only = ok
+        self.trace.log(stage=self.stage, method="visual_page",
+                       status="verified" if ok else "failed", counts=counts)
+        self.trace.log(stage=self.stage, method="assistant_page",
+                       status="visual_verified" if ok else "visual_failed", **diagnostics)
+        return ok
 
     def enlarge(self, window: Window, purpose: str) -> Window:
         self.check_budget()
@@ -221,10 +284,15 @@ class AssistantRun:
 
     def confirm_assistant(self, window: Window) -> Window:
         controls = self.fresh(window)
+        self.visual_fail = None
         if self.assistant_page(window, controls):
             return window
         if not self.assistant_identity(window, controls):
             raise AssistantError("当前窗口未通过大圆身份复核")
+        # Enlarging cannot resolve an incomplete visibility check and may
+        # introduce an overlap that did not exist at the original bounds.
+        if self.visual_fail and "遮挡检查未通过" in self.visual_fail:
+            raise AssistantError(self.visual_fail)
         target = self.enlarge(window, "assistant")
 
         def verified() -> Window | None:
@@ -232,7 +300,8 @@ class AssistantRun:
 
         verified_target = self.wait(4, verified)
         if verified_target is None:
-            raise AssistantError("放大后仍无法确认大圆的会话入口和输入区")
+            detail = f"；视觉验证：{self.visual_fail}" if self.visual_fail else ""
+            raise AssistantError(f"放大后仍无法确认大圆的会话入口和输入区{detail}")
         return verified_target
 
     def open(self) -> Window:
@@ -242,7 +311,9 @@ class AssistantRun:
         if len(assistants) > 1:
             raise AssistantError("找到多个企微助理窗口")
         if assistants:
-            return self.confirm_assistant(self.desktop.activate(assistants[0]))
+            target = self.confirm_assistant(self.desktop.activate(assistants[0]))
+            self.trace.log(stage=self.stage, method="existing_window", status="verified")
+            return target
 
         def entry(window: Window, controls: list[Control]) -> Control | None:
             return unique([
@@ -268,20 +339,28 @@ class AssistantRun:
         def focused_assistant() -> Window | None:
             current = self.desktop.foreground()
             if current is not None and not same_window(current, main):
-                if self.assistant_identity(current, self.fresh(current)):
+                controls = self.fresh(current)
+                if self.assistant_identity(current, controls):
                     return self.confirm_assistant(current)
             return None
 
         self.fresh(main)
+        hotkey = self.desktop.shortcut_name
         if self.desktop.shortcut(main):
-            self.trace.log(stage=self.stage, method="shortcut")
+            self.trace.log(stage=self.stage, method="shortcut", hotkey=hotkey, status="attempted")
             target = self.wait(4, opened)
+            if target is None:
+                target = focused_assistant()
             if target is not None:
+                self.trace.log(stage=self.stage, method="shortcut", hotkey=hotkey, status="verified")
                 return target
-            target = focused_assistant()
-            if target is not None:
-                return target
+            self.trace.log(stage=self.stage, method="shortcut", hotkey=hotkey, status="not_opened")
+            shortcut_status = f"快捷键 {hotkey} 未唤起大圆"
+        else:
+            self.trace.log(stage=self.stage, method="shortcut", hotkey=hotkey, status="disabled")
+            shortcut_status = "快捷键已关闭"
 
+        self.trace.log(stage=self.stage, method="sidebar", status="searching")
         find_entry = lambda controls: entry(main, controls)
         candidate = find_entry(self.fresh(main))
         if candidate is None:
@@ -291,14 +370,15 @@ class AssistantRun:
                 find_entry = lambda _: self.desktop.visual_entry(main)
                 candidate = find_entry([])
         if candidate is None:
-            raise AssistantError("快捷键未打开助理，侧栏也没有唯一可验证的入口")
-        self.trace.log(stage=self.stage, method="sidebar")
+            raise AssistantError(f"{shortcut_status}，侧栏也没有唯一可验证的入口")
+        self.trace.log(stage=self.stage, method="sidebar", status="attempted")
         self.click(main, candidate, find_entry)
         target = self.wait(6, opened)
         if target is None:
             target = focused_assistant()
         if target is None:
             raise AssistantError("点击侧栏后未确认助理页面")
+        self.trace.log(stage=self.stage, method="sidebar", status="verified")
         return target
 
     @staticmethod
@@ -321,6 +401,9 @@ class AssistantRun:
                 raise AssistantError(f"输入区上方未显示所要求的来源标签：{name}")
 
     def collect(self, window: Window, prompt: str, fingerprint: str) -> str:
+        if self.visual_only:
+            raise AssistantError("本机未暴露可交互控件，仅完成视觉入口验证，无法自动新建会话；"
+                                 "请改用 --semi-manual 或 --manual-input 完成采集")
         self.step("新建本次助理会话")
         find_new = lambda controls: unique(new_chat_controls(window, controls), "新建会话")
         target = find_new(self.fresh(window))

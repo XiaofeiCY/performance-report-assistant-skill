@@ -4,17 +4,27 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import io
 import json
 from pathlib import Path
+import sys
 import tempfile
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
+
+import numpy
+from PIL import Image, ImageDraw, ImageGrab
 
 import collect_wecom_smart_summary as cli
 from wecom_assistant import AssistantError, AssistantPending, AssistantRun, Control, Window, composer_controls
-from wecom_assistant_desktop import MacDesktop, WindowsDesktop, mac_send_icon_matches
+from wecom_assistant_desktop import (
+    Desktop, MacDesktop, WindowsDesktop, composer_placeholder_candidates,
+    composer_tool_layout, confidence_value, mac_send_icon_matches,
+    visual_assistant_anchors, visual_composer_boxes,
+)
+import wecom_assistant_desktop as desktop_api
 
 
 FINGERPRINT = "PRAS-20261205-111111-1234"
@@ -40,6 +50,10 @@ class FakeDesktop:
     def __init__(self, shortcut=False):
         self.active = MAIN
         self.can_shortcut = shortcut
+        self.shortcut_name = "double-option" if shortcut else "off"
+        self.assistant_titles = set(Desktop.assistant_titles)
+        self.visual_page = None
+        self.visual_windows = []
         self.actions = []
         self.draft = ""
         self.answer = []
@@ -54,6 +68,10 @@ class FakeDesktop:
         self.ocr_windows = []
         self.ocr_entry = None
         self.settle_reads = 0
+
+    def visual_assistant_page(self, window):
+        self.visual_windows.append(window)
+        return self.visual_page
 
     def windows(self):
         return [self.active]
@@ -125,7 +143,7 @@ class FakeDesktop:
         return self.clipboard
 
 
-class AssistantNavigationTests(unittest.TestCase):
+class NavigationRunMixin:
     def runner(self, desktop, **opts):
         args = argparse.Namespace(
             global_budget_seconds=20, max_wait_seconds=1, stable_seconds=0,
@@ -140,6 +158,9 @@ class AssistantNavigationTests(unittest.TestCase):
         )
         return run
 
+
+class AssistantNavigationTests(NavigationRunMixin, unittest.TestCase):
+
     def test_untitled_mac_popup_has_text_entry_and_one_large_composer(self):
         popup = Window("mac-popup", "", (-1491, -40, -531, 680))
         heading = control((0, 1), "text", value="智能助理", box=(-1442, 11, -1380, 35))
@@ -147,9 +168,11 @@ class AssistantNavigationTests(unittest.TestCase):
         badge = control((0, 3), "editor", box=(-1335, 17, -1317, 29))
         composer = control((0, 27, 0), "editor", box=(-1206, 546, -555, 608))
         controls = [heading, new_chat, badge, composer]
-        self.assertTrue(AssistantRun.assistant_page(popup, controls))
+        run = self.runner(FakeDesktop())
+        self.assertTrue(run.assistant_page(popup, controls))
         self.assertEqual(composer_controls(popup, controls), [composer])
-        self.assertFalse(AssistantRun.assistant_page(popup, [heading, new_chat, badge]))
+        self.assertFalse(run.assistant_page(popup, [heading, new_chat, badge]))
+        self.assertEqual(run.visual_only, False)
 
     def test_mac_shortcut_and_rebind_late_rendering_window(self):
         desktop = FakeDesktop(shortcut=True)
@@ -157,6 +180,26 @@ class AssistantNavigationTests(unittest.TestCase):
         result = self.runner(desktop).open()
         self.assertEqual(result, ASSISTANT)
         self.assertEqual(desktop.actions, ["shortcut"])
+
+    def test_windows_default_shortcut_validates_before_sidebar(self):
+        desktop = FakeDesktop()
+        desktop.shortcut_name = "double-ctrl"
+        desktop.require_foreground = Mock()
+
+        def press(key):
+            desktop.actions.append(key)
+            if desktop.actions == ["ctrl", "ctrl"]:
+                desktop.active = ASSISTANT
+
+        desktop.input = NS(press=press)
+        desktop.shortcut = lambda window: WindowsDesktop.shortcut(desktop, window)
+        run = self.runner(desktop)
+        with patch.object(desktop_api.time, "sleep"):
+            self.assertEqual(run.open(), ASSISTANT)
+        self.assertEqual(desktop.actions, ["ctrl", "ctrl"])
+        self.assertEqual(desktop.require_foreground.call_args_list, [call(MAIN), call(MAIN)])
+        self.assertEqual(desktop.enlarge_targets, [])
+        run.trace.log.assert_any_call(stage=run.stage, method="shortcut", hotkey="double-ctrl", status="verified")
 
     def test_windows_side_entry_full_run(self):
         desktop = FakeDesktop()
@@ -184,16 +227,28 @@ class AssistantNavigationTests(unittest.TestCase):
 
     def test_shortcut_failure_enlarges_before_rechecking_controls(self):
         desktop = FakeDesktop()
+        desktop.shortcut_name = "double-ctrl"
         desktop.shortcut = Mock(return_value=True)
         desktop.entry = []
         desktop.enlarged_main = Window("main", "企业微信", (-40, 10, 1460, 1000))
         moved = control((2,), "button", "助理", box=(-28, 860, 24, 899))
         desktop.entry_after_enlarge = [moved]
         desktop.click = Mock(side_effect=lambda *_: setattr(desktop, "active", ASSISTANT))
-        self.assertEqual(self.runner(desktop).open(), ASSISTANT)
+        run = self.runner(desktop)
+        self.assertEqual(run.open(), ASSISTANT)
+        desktop.shortcut.assert_called_once_with(MAIN)
         self.assertEqual(desktop.enlarge_targets, [MAIN])
         self.assertEqual(desktop.ocr_windows, [])
         desktop.click.assert_called_once_with(desktop.enlarged_main, moved)
+        entry_sequence = [entry for entry in run.trace.log.call_args_list
+                          if entry.kwargs.get("method") in {"shortcut", "sidebar"}]
+        self.assertEqual(entry_sequence, [
+            call(stage=run.stage, method="shortcut", hotkey="double-ctrl", status="attempted"),
+            call(stage=run.stage, method="shortcut", hotkey="double-ctrl", status="not_opened"),
+            call(stage=run.stage, method="sidebar", status="searching"),
+            call(stage=run.stage, method="sidebar", status="attempted"),
+            call(stage=run.stage, method="sidebar", status="verified"),
+        ])
 
     def test_sidebar_ocr_uses_only_the_enlarged_geometry(self):
         desktop = FakeDesktop()
@@ -287,6 +342,836 @@ class AssistantNavigationTests(unittest.TestCase):
             run.collect(run.open(), PROMPT, FINGERPRINT)
 
 
+class WindowsVisualEntryTests(NavigationRunMixin, unittest.TestCase):
+    WINDOWS_POPUP = Window("win-assistant", "企业微信-智能助理", (0, 0, 900, 700))
+    COUNTS = "助理标识 1、新建会话 1、输入区 1"
+    VERIFIED = COUNTS + "；输入框结构（边框、工具布局）与占位文字交叉验证一致，视觉入口验证通过"
+    INSUFFICIENT = COUNTS + "；未发现输入框结构证据（边框与工具布局），按证据不足停止"
+
+    def visual_desktop(self):
+        desktop = FakeDesktop()
+        desktop.assistant_titles = set(WindowsDesktop.assistant_titles)
+        desktop.controls = lambda window: []
+        desktop.visual_page = (True, self.VERIFIED)
+        return desktop
+
+    def test_windows_accepts_only_the_exact_assistant_title(self):
+        self.assertIn("企业微信-智能助理", WindowsDesktop.assistant_titles)
+        self.assertNotIn("企业微信-智能助理", Desktop.assistant_titles)
+        desktop = FakeDesktop()
+        desktop.assistant_titles = set(WindowsDesktop.assistant_titles)
+        run = self.runner(desktop)
+        self.assertTrue(run.assistant_identity(self.WINDOWS_POPUP, []))
+        for title in ("企业微信-智能助理-设置", "我的企业微信-智能助理", "企业微信 智能助理 历史"):
+            self.assertFalse(run.assistant_identity(Window("w", title, (0, 0, 900, 700)), []))
+
+    def test_existing_window_visual_entry_fails_safe_without_editor_evidence(self):
+        desktop = self.visual_desktop()
+        desktop.active = self.WINDOWS_POPUP
+        desktop.visual_page = (False, self.INSUFFICIENT)
+        run = self.runner(desktop)
+        with self.assertRaisesRegex(AssistantError, "视觉验证"):
+            run.open()
+        self.assertEqual(desktop.actions, [])
+        run.trace.log.assert_any_call(stage=run.stage, method="visual_page",
+                                      status="failed", counts=self.INSUFFICIENT)
+
+    def test_shortcut_opened_popup_visual_entry_fails_safe(self):
+        desktop = self.visual_desktop()
+        desktop.shortcut_name = "shift-alt-d"
+        desktop.shortcut = Mock(side_effect=lambda window: setattr(desktop, "active", self.WINDOWS_POPUP) or True)
+        desktop.visual_page = (False, self.INSUFFICIENT)
+        run = self.runner(desktop)
+        with self.assertRaisesRegex(AssistantError, "视觉验证"):
+            run.open()
+        self.assertEqual(desktop.actions, [])
+        run.trace.log.assert_any_call(stage=run.stage, method="shortcut",
+                                      hotkey="shift-alt-d", status="attempted")
+        run.trace.log.assert_any_call(stage=run.stage, method="visual_page",
+                                      status="failed", counts=self.INSUFFICIENT)
+
+    def test_existing_window_visual_entry_succeeds_with_editor_evidence(self):
+        desktop = self.visual_desktop()
+        desktop.active = self.WINDOWS_POPUP
+        run = self.runner(desktop)
+        self.assertEqual(run.open(), self.WINDOWS_POPUP)
+        self.assertEqual(desktop.actions, [])
+        self.assertTrue(run.visual_only)
+        run.trace.log.assert_any_call(stage=run.stage, method="visual_page",
+                                      status="verified", counts=self.VERIFIED)
+
+    def test_shortcut_opened_popup_visual_entry_succeeds_with_editor_evidence(self):
+        desktop = self.visual_desktop()
+        desktop.shortcut_name = "shift-alt-d"
+        desktop.shortcut = Mock(side_effect=lambda window: setattr(desktop, "active", self.WINDOWS_POPUP) or True)
+        run = self.runner(desktop)
+        self.assertEqual(run.open(), self.WINDOWS_POPUP)
+        self.assertEqual(desktop.actions, [])
+        run.trace.log.assert_any_call(stage=run.stage, method="shortcut",
+                                      hotkey="shift-alt-d", status="attempted")
+        run.trace.log.assert_any_call(stage=run.stage, method="visual_page",
+                                      status="verified", counts=self.VERIFIED)
+
+    def test_occlusion_does_not_maximize_assistant(self):
+        desktop = self.visual_desktop()
+        desktop.active = self.WINDOWS_POPUP
+        desktop.visual_page = (False, "截图前遮挡检查未通过（上方窗口遍历达到上限），未执行视觉验证")
+        with self.assertRaisesRegex(AssistantError, "遮挡检查未通过"):
+            self.runner(desktop).open()
+        self.assertEqual(desktop.enlarge_targets, [])
+        self.assertEqual(desktop.actions, [])
+
+    def test_visual_failure_reports_counts_and_never_clicks(self):
+        desktop = self.visual_desktop()
+        desktop.active = self.WINDOWS_POPUP
+        desktop.visual_page = (False, "助理标识 1、新建会话 0、输入区 1")
+        with self.assertRaisesRegex(AssistantError, "视觉验证：助理标识 1、新建会话 0、输入区 1"):
+            self.runner(desktop).open()
+        self.assertEqual(desktop.actions, [])
+
+    def test_visual_only_entry_never_starts_collection(self):
+        desktop = self.visual_desktop()
+        desktop.active = self.WINDOWS_POPUP
+        run = self.runner(desktop)
+        self.assertEqual(run.open(), self.WINDOWS_POPUP)
+        with self.assertRaisesRegex(AssistantError, "仅完成视觉入口验证"):
+            run.collect(self.WINDOWS_POPUP, PROMPT, FINGERPRINT)
+        self.assertEqual(desktop.actions, [])
+
+    def test_visual_verification_skipped_when_window_not_foreground(self):
+        desktop = self.visual_desktop()
+        desktop.foreground = Mock(return_value=MAIN)
+        desktop.visual_page = (True, self.COUNTS)
+        run = self.runner(desktop)
+        self.assertFalse(run.assistant_page(self.WINDOWS_POPUP, []))
+        self.assertEqual(desktop.visual_windows, [])
+
+    def test_native_controls_short_circuit_visual_verification(self):
+        desktop = FakeDesktop()
+        desktop.active = ASSISTANT
+        desktop.visual_page = (True, self.COUNTS)
+        run = self.runner(desktop)
+        self.assertTrue(run.assistant_page(ASSISTANT, desktop.controls(ASSISTANT)))
+        self.assertEqual(desktop.visual_windows, [])
+        desktop.controls = lambda window: [NEW_CHAT]
+        self.assertFalse(run.assistant_page(ASSISTANT, [NEW_CHAT]))
+        self.assertEqual(desktop.visual_windows, [])
+
+    def test_main_window_is_not_assistant_identity(self):
+        run = self.runner(FakeDesktop())
+        self.assertFalse(run.assistant_identity(MAIN, []))
+
+    def test_main_window_never_runs_visual_verification(self):
+        desktop = self.visual_desktop()
+        desktop.active = MAIN
+        run = self.runner(desktop)
+        self.assertFalse(run.assistant_identity(MAIN, []))
+        self.assertFalse(run.assistant_page(MAIN, []))
+        self.assertEqual(desktop.visual_windows, [])
+
+    def test_near_miss_title_never_runs_visual_verification(self):
+        desktop = self.visual_desktop()
+        impostor = Window("w", "企业微信-智能助理-设置", (0, 0, 900, 700))
+        desktop.active = impostor
+        run = self.runner(desktop)
+        self.assertFalse(run.assistant_identity(impostor, []))
+        self.assertFalse(run.assistant_page(impostor, []))
+        self.assertEqual(desktop.visual_windows, [])
+
+
+class VisualFallbackGateTests(NavigationRunMixin, unittest.TestCase):
+    """Only irrelevant static controls may fall through to the read-only
+    visual verification. Any interactive control or partial native target
+    blocks it safely, and the trace records the decision."""
+
+    POPUP = Window("win-assistant", "企业微信-智能助理", (0, 0, 900, 700))
+    VERIFIED = ("助理标识 1、新建会话 1、输入区 0；输入框结构（边框、工具布局）"
+                "与占位文字交叉验证一致，视觉入口验证通过")
+
+    def fallback_desktop(self, controls):
+        desktop = FakeDesktop()
+        desktop.active = self.POPUP
+        desktop.assistant_titles = set(WindowsDesktop.assistant_titles)
+        desktop.controls = lambda window: list(controls)
+        desktop.visual_page = (True, self.VERIFIED)
+        return desktop
+
+    def check(self, controls):
+        desktop = self.fallback_desktop(controls)
+        run = self.runner(desktop)
+        ok = run.assistant_page(self.POPUP, desktop.controls(self.POPUP))
+        return desktop, run, ok
+
+    def test_title_only_static_text_enters_visual_verification(self):
+        title = control((), "text", "企业微信-智能助理", box=(10, 5, 210, 30))
+        desktop, run, ok = self.check([title])
+        self.assertTrue(ok)
+        self.assertEqual(desktop.visual_windows, [self.POPUP])
+        self.assertTrue(run.visual_only)
+
+    def test_empty_controls_still_enter_visual_verification(self):
+        desktop, run, ok = self.check([])
+        self.assertTrue(ok)
+        self.assertEqual(desktop.visual_windows, [self.POPUP])
+
+    def test_static_text_other_than_title_enters_visual_verification(self):
+        note = control((0,), "text", value="智能助理", box=(20, 10, 120, 40))
+        desktop, run, ok = self.check([note])
+        self.assertTrue(ok)
+        self.assertEqual(desktop.visual_windows, [self.POPUP])
+
+    def test_partial_native_target_blocks_visual_fallback(self):
+        desktop, run, ok = self.check([NEW_CHAT])
+        self.assertFalse(ok)
+        self.assertEqual(desktop.visual_windows, [])
+
+    def test_conflicting_native_targets_block_visual_fallback(self):
+        editor = control((2,), "editor", box=(200, 550, 650, 640))
+        duplicate = control((0, 1), "button", "新建会话", box=(20, 130, 110, 158))
+        desktop, run, ok = self.check([NEW_CHAT, duplicate, editor])
+        self.assertFalse(ok)
+        self.assertEqual(desktop.visual_windows, [])
+
+    def test_disabled_interactive_control_blocks_visual_fallback(self):
+        disabled = control((0,), "button", "发送", box=(630, 625, 660, 655))
+        disabled = Control(disabled.path, disabled.role, disabled.names, disabled.value,
+                           disabled.box, None, enabled=False)
+        desktop, run, ok = self.check([disabled])
+        self.assertFalse(ok)
+        self.assertEqual(desktop.visual_windows, [])
+
+    def test_unrelated_button_blocks_visual_fallback(self):
+        desktop, run, ok = self.check([control((0,), "button", "历史", box=(200, 200, 260, 230))])
+        self.assertFalse(ok)
+        self.assertEqual(desktop.visual_windows, [])
+
+    def test_editor_elsewhere_blocks_visual_fallback(self):
+        top_editor = control((3,), "editor", box=(200, 100, 650, 140))
+        desktop, run, ok = self.check([top_editor])
+        self.assertFalse(ok)
+        self.assertEqual(desktop.visual_windows, [])
+
+    def test_blocked_fallback_logs_skip_reason_without_visual_call(self):
+        desktop, run, ok = self.check([control((0,), "button", "历史", box=(200, 200, 260, 230))])
+        self.assertFalse(ok)
+        self.assertEqual(desktop.visual_windows, [])
+        skips = [call for call in run.trace.log.call_args_list
+                 if call.kwargs.get("method") == "assistant_page"
+                 and call.kwargs.get("status") == "visual_skipped"]
+        self.assertTrue(skips)
+        self.assertIn("reason", skips[0].kwargs)
+        self.assertIn("control_total", skips[0].kwargs)
+
+
+class ControlDiagnosticsTests(unittest.TestCase):
+    def test_roles_and_bounds_are_counted_without_names_or_values(self):
+        from wecom_assistant import control_diagnostics
+        controls = [
+            control((0,), "button", "新建会话", box=(20, 90, 110, 120)),
+            control((0,), "text", value="智能助理", box=(20, 10, 120, 40)),
+            control((1,), "editor", value="内部数据勿泄", box=(200, 550, 650, 640)),
+        ]
+        info = control_diagnostics(controls)
+        self.assertEqual(info["control_total"], 3)
+        self.assertEqual(info["role_counts"], {"button": 1, "text": 1, "editor": 1})
+        for entry in info["control_sample"]:
+            self.assertEqual(set(entry), {"role", "bounds", "enabled"})
+        serialized = json.dumps(info, ensure_ascii=False)
+        self.assertNotIn("新建会话", serialized)
+        self.assertNotIn("智能助理", serialized)
+        self.assertNotIn("内部数据勿泄", serialized)
+
+    def test_sample_is_deduplicated_and_bounded(self):
+        from wecom_assistant import CONTROL_SAMPLE_LIMIT, control_diagnostics
+        rows = [control((i,), "text", box=(i, i, i + 1, i + 1)) for i in range(10)]
+        info = control_diagnostics(rows + [control((9,), "text", box=(9, 9, 10, 10))])
+        self.assertEqual(len(info["control_sample"]), 10)
+        many = [control((i,), "text", box=(i, i, i + 1, i + 1))
+                for i in range(CONTROL_SAMPLE_LIMIT + 50)]
+        info = control_diagnostics(many)
+        self.assertEqual(info["sample_size"], CONTROL_SAMPLE_LIMIT)
+        self.assertEqual(len(info["control_sample"]), CONTROL_SAMPLE_LIMIT)
+
+
+class VisualAnchorTests(unittest.TestCase):
+    BOX = (0, 0, 900, 700)
+
+    def row(self, text, box):
+        return (text, box)
+
+    def test_unique_triple_matches_each_region(self):
+        rows = [
+            self.row("智能助理", (20, 10, 120, 40)),
+            self.row("新建会话", (20, 70, 110, 98)),
+            self.row("问问大圆", (200, 600, 310, 628)),
+        ]
+        self.assertEqual(visual_assistant_anchors(rows, self.BOX), (1, 1, 1))
+
+    def test_duplicates_and_missing_anchors_are_counted(self):
+        rows = [
+            self.row("智能助理", (20, 10, 120, 40)),
+            self.row("大圆", (140, 12, 180, 38)),
+            self.row("新建会话", (20, 70, 110, 98)),
+        ]
+        self.assertEqual(visual_assistant_anchors(rows, self.BOX), (2, 1, 0))
+
+    def test_body_prefix_text_is_not_a_composer(self):
+        rows = [
+            self.row("智能助理", (20, 10, 120, 40)),
+            self.row("新建会话", (20, 70, 110, 98)),
+            self.row("问问大圆今天开会了吗", (210, 362, 430, 387)),
+        ]
+        self.assertEqual(visual_assistant_anchors(rows, self.BOX), (1, 1, 0))
+
+    def test_history_placeholder_name_is_not_a_composer(self):
+        rows = [
+            self.row("智能助理", (20, 10, 120, 40)),
+            self.row("新建会话", (20, 70, 110, 98)),
+            self.row("问问大圆", (20, 90, 120, 118)),
+        ]
+        self.assertEqual(visual_assistant_anchors(rows, self.BOX), (1, 1, 0))
+
+    def test_duplicate_placeholder_is_ambiguous(self):
+        rows = [
+            self.row("智能助理", (20, 10, 120, 40)),
+            self.row("新建会话", (20, 70, 110, 98)),
+            self.row("问问大圆", (200, 600, 310, 628)),
+            self.row("问问大圆", (320, 600, 430, 628)),
+        ]
+        self.assertEqual(visual_assistant_anchors(rows, self.BOX), (1, 1, 2))
+
+    def test_duplicate_placeholder_at_different_heights_is_not_filtered(self):
+        rows = [
+            self.row("智能助理", (20, 10, 120, 40)),
+            self.row("新建会话", (20, 70, 110, 98)),
+            self.row("问问大圆", (210, 362, 320, 387)),
+            self.row("问问大圆", (210, 600, 320, 628)),
+        ]
+        self.assertEqual(visual_assistant_anchors(rows, self.BOX), (1, 1, 2))
+
+    def test_wrong_regions_and_body_text_never_match(self):
+        rows = [
+            self.row("智能助理", (400, 10, 500, 40)),
+            self.row("新建会话", (300, 70, 390, 98)),
+            self.row("问问大圆", (20, 200, 110, 228)),
+            self.row("大圆说今天完成了工作", (30, 400, 400, 428)),
+            self.row("助理", (20, 10, 60, 38)),
+        ]
+        self.assertEqual(visual_assistant_anchors(rows, self.BOX), (0, 0, 0))
+
+    def test_outside_window_rows_are_ignored(self):
+        rows = [self.row("智能助理", (820, 10, 960, 40))]
+        self.assertEqual(visual_assistant_anchors(rows, self.BOX), (0, 0, 0))
+
+
+def _overlapping_fill(hwnd, byref_rect):
+    byref_rect._obj.left, byref_rect._obj.top = 10, 10
+    byref_rect._obj.right, byref_rect._obj.bottom = 40, 40
+    return 1
+
+
+class OcclusionTests(unittest.TestCase):
+    WINDOW = Window(("hwnd", 1), "企业微信-智能助理", (0, 0, 50, 50), 1)
+    VISUAL_WINDOW = Window(("hwnd", 1), "企业微信-智能助理", (0, 0, 300, 240), 1)
+    ABOVE = 3  # GW_HWNDPREV — the next window above the target in the z-order
+    BELOW = 2  # GW_HWNDNEXT — the next window below the target in the z-order
+
+    def desktop_with(self, get_window, visible=lambda hwnd: True, rect_fill=_overlapping_fill):
+        desktop = WindowsDesktop.__new__(WindowsDesktop)
+        user = Mock()
+        user.GetWindow = Mock(side_effect=get_window)
+        user.IsWindowVisible = Mock(side_effect=visible)
+        user.GetWindowRect = Mock(side_effect=rect_fill)
+        desktop.user = user
+        return desktop
+
+    def test_window_above_with_overlapping_rect_is_occlusion(self):
+        desktop = self.desktop_with(lambda hwnd, cmd: 9 if (hwnd, cmd) == (1, self.ABOVE) else 0)
+        self.assertIn("矩形相交", desktop._occluded(self.WINDOW))
+
+    def test_window_below_is_never_treated_as_occlusion(self):
+        desktop = self.desktop_with(lambda hwnd, cmd: 9 if (hwnd, cmd) == (1, self.BELOW) else 0)
+        self.assertFalse(desktop._occluded(self.WINDOW))
+
+    def test_occlusion_one_window_above_is_detected(self):
+        def chain(hwnd, cmd):
+            if cmd != self.ABOVE:
+                return 0
+            return {1: 5, 5: 9}.get(hwnd, 0)
+
+        desktop = self.desktop_with(chain, visible=lambda hwnd: hwnd != 5)
+        self.assertTrue(desktop._occluded(self.WINDOW))
+
+    def test_invisible_window_above_is_not_occlusion(self):
+        desktop = self.desktop_with(
+            lambda hwnd, cmd: 9 if (hwnd, cmd) == (1, self.ABOVE) else 0,
+            visible=lambda hwnd: False,
+        )
+        self.assertFalse(desktop._occluded(self.WINDOW))
+
+    def test_non_overlapping_window_above_is_not_occlusion(self):
+        def far_fill(hwnd, byref_rect):
+            byref_rect._obj.left, byref_rect._obj.top = 200, 200
+            byref_rect._obj.right, byref_rect._obj.bottom = 220, 220
+            return 1
+
+        desktop = self.desktop_with(
+            lambda hwnd, cmd: 9 if (hwnd, cmd) == (1, self.ABOVE) else 0,
+            rect_fill=far_fill,
+        )
+        self.assertFalse(desktop._occluded(self.WINDOW))
+
+    def test_unreadable_window_rect_stops_verification(self):
+        desktop = self.desktop_with(
+            lambda hwnd, cmd: 9 if (hwnd, cmd) == (1, self.ABOVE) else 0,
+            rect_fill=lambda hwnd, byref_rect: 0,
+        )
+        self.assertIn("读取失败", desktop._occluded(self.WINDOW))
+
+    def test_long_chain_checks_windows_beyond_64(self):
+        def chain(hwnd, cmd):
+            return hwnd + 1 if hwnd < 100 else 0
+        desktop = self.desktop_with(chain, visible=lambda hwnd: False)
+        self.assertIsNone(desktop._occluded(self.WINDOW))
+        desktop = self.desktop_with(chain, visible=lambda hwnd: hwnd == 100)
+        self.assertIn("矩形相交", desktop._occluded(self.WINDOW))
+
+    def test_cycle_does_not_pass_or_spin(self):
+        desktop = self.desktop_with(lambda hwnd, cmd: 2 if hwnd != 2 else 3,
+                                    visible=lambda hwnd: False)
+        self.assertIn("循环", desktop._occluded(self.WINDOW))
+        self.assertEqual(desktop.user.GetWindow.call_count, 3)
+
+    def test_unbounded_z_chain_stops_within_scan_limit(self):
+        desktop = self.desktop_with(
+            lambda hwnd, cmd: hwnd + 1 if cmd == self.ABOVE else 0,
+            visible=lambda hwnd: False,
+        )
+        self.assertIn("遍历达到上限", desktop._occluded(self.WINDOW))
+
+    def make_visual_desktop(self):
+        desktop = WindowsDesktop.__new__(WindowsDesktop)
+        desktop._display_regions = Mock(return_value=[self.VISUAL_WINDOW.box])
+        desktop.require_foreground = Mock()
+        desktop.prepare_screen_capture = Mock()
+        desktop.ocr = Mock(return_value=([], None))
+        return desktop
+
+    def test_capture_skipped_when_occluded(self):
+        desktop = self.make_visual_desktop()
+        desktop._occluded = Mock(return_value=True)
+        grab = Mock()
+        with (
+            patch.dict(sys.modules, {"rapidocr_onnxruntime": NS(RapidOCR=Mock())}),
+            patch.object(ImageGrab, "grab", grab),
+        ):
+            ok, detail = desktop.visual_assistant_page(self.VISUAL_WINDOW)
+        self.assertFalse(ok)
+        self.assertIn("遮挡", detail)
+        grab.assert_not_called()
+
+    def test_occlusion_rechecked_after_recognition(self):
+        desktop = self.make_visual_desktop()
+        desktop._occluded = Mock(side_effect=[False, True])
+        image = Image.new("RGB", (300, 240), (245, 247, 250))
+        grab = Mock(return_value=image)
+        with (
+            patch.dict(sys.modules, {"rapidocr_onnxruntime": NS(RapidOCR=Mock())}),
+            patch.object(ImageGrab, "grab", grab),
+        ):
+            ok, detail = desktop.visual_assistant_page(self.VISUAL_WINDOW)
+        self.assertFalse(ok)
+        self.assertIn("结果作废", detail)
+        grab.assert_called_once()
+
+
+def composer_image(box=(0.30, 0.76, 0.97, 0.97), toolbar=True, border=True,
+                   tools=True, send=True, white=True, second_box=False,
+                   size=(300, 240)) -> Image.Image:
+    """Synthetic capture with the observed Assistant composer proportions:
+    chat background, a white rounded box with a light gray border, a tool
+    strip above it, dark tools bottom-left, and a blue send square with a
+    white glyph bottom-right."""
+    image = Image.new("RGB", size, (245, 247, 250))
+    draw = ImageDraw.Draw(image)
+
+    def place(fx1, fy1, fx2, fy2):
+        x1, y1, x2, y2 = (round(fx1 * size[0]), round(fy1 * size[1]),
+                          round(fx2 * size[0]), round(fy2 * size[1]))
+        if white:
+            draw.rectangle([x1, y1, x2, y2], fill=(255, 255, 255))
+        if border:
+            draw.rectangle([x1, y1, x2, y2], outline=(230, 231, 232))
+        if toolbar:
+            draw.rectangle([x1 + 4, y1 - round(size[1] * 0.05), x2 - 4, y1 - 4],
+                           fill=(238, 240, 243))
+            for i in range(6):
+                draw.line([x1 + 10 + i * 8, y1 - 10, x1 + 10 + i * 8, y1 - 5],
+                          fill=(40, 44, 52))
+        if tools:
+            draw.rectangle([x1 + 6, y2 - 14, x1 + 11, y2 - 2], fill=(16, 20, 26))
+            draw.rectangle([x1 + 16, y2 - 11, x1 + 20, y2 - 4], fill=(16, 20, 26))
+        if send:
+            draw.rounded_rectangle([x2 - 22, y2 - 22, x2 - 2, y2 - 2], radius=5,
+                                   fill=(172, 207, 250))
+            draw.polygon([(x2 - 15, y2 - 9), (x2 - 12, y2 - 14), (x2 - 9, y2 - 9)],
+                         fill=(255, 255, 255))
+
+    place(*box)
+    if second_box:
+        place(0.30, 0.55, 0.97, 0.65)
+    return image
+
+
+class WindowsRegionTests(unittest.TestCase):
+    """Keep Pillow's actual desktop-offset crop, replace only the Win32 backend."""
+
+    def setUp(self):
+        self.desktop = WindowsDesktop.__new__(WindowsDesktop)
+        self.desktop.require_foreground = Mock()
+        self.desktop._occluded = Mock(return_value=None)
+        self.desktop._display_regions = Mock(return_value=[
+            (-400, -80, 0, 320), (0, 0, 400, 320), (400, 0, 800, 320)])
+        self.desktop.ocr = Mock(return_value=([], None))
+
+    @staticmethod
+    def backend(image, origin):
+        def capture(layered, all_screens, *args):
+            canvas = Image.new("RGB", (1200, 400) if all_screens else (400, 320))
+            x, y = (-400, -80) if all_screens else (0, 0)
+            canvas.paste(image, (origin[0] - x, origin[1] - y))
+            return (x, y), canvas.size, canvas.tobytes("raw", "BGR", 0, -1)
+        return capture
+
+    @unittest.skipUnless(sys.platform == "win32", "Pillow Win32 crop")
+    def test_desktop_offsets_keep_page_and_sidebar_pixels(self):
+        image = composer_image()
+        rows = VisualPageEvidenceTests
+        for x, y in [(40, 28), (440, 28), (-360, -50)]:
+            with self.subTest(origin=(x, y)), patch.object(
+                Image.core, "grabscreen_win32", self.backend(image, (x, y))
+            ), patch.dict(sys.modules, {"rapidocr_onnxruntime": NS(RapidOCR=Mock())}):
+                window = Window(1, "企业微信-智能助理", (x, y, x+300, y+240), 1)
+                self.desktop.ocr.return_value = ([rows.IDENTITY, rows.NEW_CHAT, rows.GARBLED], None)
+                ok, detail = self.desktop.visual_assistant_page(window)
+                numpy.testing.assert_array_equal(self.desktop.ocr.call_args.args[0],
+                                                 numpy.asarray(image.resize((900, 720))))
+                self.assertTrue(ok, detail)
+                self.desktop.ocr.return_value = ([], None)
+                self.desktop.visual_entry(window)
+                numpy.testing.assert_array_equal(self.desktop.ocr.call_args.args[0],
+                    numpy.asarray(image.crop((0, 0, 37, 240)).resize((111, 720))))
+
+    def test_bad_frames_never_reach_ocr(self):
+        for size, color, reason in [((300, 240), "black", "全黑"), ((299, 240), "white", "尺寸")]:
+            with patch.object(ImageGrab, "grab", return_value=Image.new("RGB", size, color)), \
+                 patch.dict(sys.modules, {"rapidocr_onnxruntime": NS(RapidOCR=Mock())}):
+                ok, detail = self.desktop.visual_assistant_page(
+                    Window(1, "企业微信-智能助理", (0, 0, 300, 240), 1))
+                self.assertFalse(ok)
+                self.assertIn(reason, detail)
+                self.desktop.ocr.assert_not_called()
+
+    def test_offscreen_or_gap_rejected_before_grab(self):
+        with patch.object(ImageGrab, "grab") as grab:
+            for box in [(600, 0, 900, 240), (-120, -20, 180, 220)]:
+                with self.assertRaisesRegex(AssistantError, "显示"):
+                    self.desktop._capture_region(box)
+            grab.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "win32", "Win32 monitor callback")
+    def test_monitor_enumeration_and_seam(self):
+        def enumerate_displays(dc, clip, callback, data):
+            for bounds in [(-400, -80, 0, 320), (0, 0, 400, 320)]:
+                rect = desktop_api.wintypes.RECT(*bounds)
+                self.assertTrue(callback(None, None, ctypes.pointer(rect), data))
+            return 1
+
+        del self.desktop._display_regions
+        self.desktop.user = Mock(EnumDisplayMonitors=enumerate_displays)
+        image = composer_image()
+        with patch.object(Image.core, "grabscreen_win32", self.backend(image, (-120, 20))):
+            crop = self.desktop._capture_region((-120, 20, 180, 260))
+            self.assertEqual(crop.tobytes(), image.tobytes())
+        self.desktop.user.EnumDisplayMonitors = Mock(return_value=0)
+        with patch.object(ImageGrab, "grab") as grab, self.assertRaisesRegex(AssistantError, "边界"):
+            self.desktop._capture_region((0, 0, 300, 240))
+        grab.assert_not_called()
+
+
+class VisualPageEvidenceTests(unittest.TestCase):
+    """The OCR page verification requires identity and new-chat anchors plus
+    an independent composer structure: exactly one bordered white box with
+    the observed tool layout and exactly one placeholder-prefix row inside."""
+
+    WINDOW = Window(("hwnd", 1), "企业微信-智能助理", (0, 0, 300, 240), 1)
+    IDENTITY = ([(20, 10), (120, 10), (120, 40), (20, 40)], "智能助理", 0.95)
+    NEW_CHAT = ([(20, 70), (110, 70), (110, 98), (20, 98)], "新建会话", 0.95)
+    COMPOSER = ([(200, 600), (310, 600), (310, 628), (200, 628)], "问问大圆", 0.95)
+    GARBLED = ([(300, 555), (420, 555), (420, 572), (300, 572)],
+               "问问大圆输使用技能和机器", "0.8652248841065627")
+    PLAIN = Image.new("RGB", (300, 240), (245, 247, 250))
+
+    def verify(self, rows, image):
+        desktop = WindowsDesktop.__new__(WindowsDesktop)
+        desktop._display_regions = Mock(return_value=[self.WINDOW.box])
+        desktop.require_foreground = Mock()
+        desktop.prepare_screen_capture = Mock()
+        desktop._occluded = Mock(return_value=False)
+        desktop.ocr = Mock(return_value=(rows, None))
+        with (
+            patch.dict(sys.modules, {"rapidocr_onnxruntime": NS(RapidOCR=Mock())}),
+            patch.object(ImageGrab, "grab", return_value=image),
+        ):
+            return desktop.visual_assistant_page(self.WINDOW)
+
+    def test_unique_triple_candidates_still_lack_editor_structure_evidence(self):
+        ok, detail = self.verify([self.IDENTITY, self.NEW_CHAT, self.COMPOSER], self.PLAIN)
+        self.assertFalse(ok)
+        self.assertIn("证据不足", detail)
+        self.assertIn("助理标识 1、新建会话 1、输入区 1", detail)
+
+    def test_placeholder_like_body_text_is_insufficient_evidence(self):
+        body = ([(210, 362), (320, 362), (320, 387), (210, 387)], "问问大圆", 0.95)
+        ok, detail = self.verify([self.IDENTITY, self.NEW_CHAT, body], self.PLAIN)
+        self.assertFalse(ok)
+        self.assertIn("证据不足", detail)
+
+    def test_duplicate_placeholder_at_different_heights_is_ambiguous(self):
+        body = ([(210, 362), (320, 362), (320, 387), (210, 387)], "问问大圆", 0.95)
+        ok, detail = self.verify([self.IDENTITY, self.NEW_CHAT, body, self.COMPOSER], self.PLAIN)
+        self.assertFalse(ok)
+        self.assertIn("助理标识 1、新建会话 1、输入区 2", detail)
+
+    def test_garbled_placeholder_with_string_confidence_and_structure_passes(self):
+        ok, detail = self.verify([self.IDENTITY, self.NEW_CHAT, self.GARBLED], composer_image())
+        self.assertTrue(ok, detail)
+        self.assertIn("交叉验证一致", detail)
+        self.assertIn("助理标识 1、新建会话 1、输入区 0", detail)
+
+    def test_exact_placeholder_inside_structure_passes(self):
+        inside = ([(300, 555), (420, 555), (420, 572), (300, 572)], "问问大圆", "0.95")
+        ok, detail = self.verify([self.IDENTITY, self.NEW_CHAT, inside], composer_image())
+        self.assertTrue(ok, detail)
+        self.assertIn("助理标识 1、新建会话 1、输入区 1", detail)
+
+    def test_structure_without_placeholder_text_is_insufficient(self):
+        ok, detail = self.verify([self.IDENTITY, self.NEW_CHAT], composer_image())
+        self.assertFalse(ok)
+        self.assertIn("证据不足", detail)
+
+    def test_external_suggestion_does_not_compete_with_verified_placeholder(self):
+        body = ([(210, 362), (320, 362), (320, 387), (210, 387)], "问问大圆", 0.95)
+        ok, detail = self.verify([self.IDENTITY, self.NEW_CHAT, self.GARBLED, body], composer_image())
+        self.assertTrue(ok, detail)
+
+    def test_invalid_confidence_placeholder_never_passes(self):
+        garbled = ([(300, 555), (420, 555), (420, 572), (300, 572)],
+                   "问问大圆输使用技能和机器", "high")
+        ok, detail = self.verify([self.IDENTITY, self.NEW_CHAT, garbled], composer_image())
+        self.assertFalse(ok)
+        self.assertIn("歧义", detail)
+
+    def test_external_suggestion_with_bad_score_does_not_compete(self):
+        body = ([(210, 362), (320, 362), (320, 387), (210, 387)], "问问大圆")
+        for bad in ("nan", "high", None):
+            with self.subTest(confidence=bad):
+                row = (body[0], body[1], bad)
+                ok, detail = self.verify(
+                    [self.IDENTITY, self.NEW_CHAT, self.GARBLED, row], composer_image())
+                self.assertTrue(ok, detail)
+
+    def test_border_crossing_or_second_internal_placeholder_blocks(self):
+        for y in (540, 575):
+            for score in (0.98, None):
+                row = ([(300, y), (410, y), (410, y+18), (300, y+18)], "输入问题", score)
+                ok, detail = self.verify([self.IDENTITY, self.NEW_CHAT, self.GARBLED, row], composer_image())
+                self.assertFalse(ok, detail)
+
+    def test_unusable_confidence_identity_duplicate_stops(self):
+        dup = ([(20, 10), (120, 10), (120, 40), (20, 40)], "智能助理", "high")
+        ok, detail = self.verify(
+            [self.IDENTITY, self.NEW_CHAT, self.GARBLED, dup], composer_image())
+        self.assertFalse(ok)
+        self.assertIn("歧义", detail)
+
+    def test_unusable_confidence_new_chat_duplicate_stops(self):
+        dup = ([(20, 70), (110, 70), (110, 98), (20, 98)], "新建会话", None)
+        ok, detail = self.verify(
+            [self.IDENTITY, self.NEW_CHAT, self.GARBLED, dup], composer_image())
+        self.assertFalse(ok)
+        self.assertIn("歧义", detail)
+
+    def test_unusable_confidence_placeholder_duplicate_inside_structure_stops(self):
+        dup = ([(300, 560), (420, 560), (420, 577), (300, 577)], "问问大圆", "high")
+        ok, detail = self.verify(
+            [self.IDENTITY, self.NEW_CHAT, self.GARBLED, dup], composer_image())
+        self.assertFalse(ok)
+        self.assertIn("歧义", detail)
+
+    def test_unusable_confidence_unrelated_text_does_not_block(self):
+        noise = ([(450, 300), (560, 300), (560, 325), (450, 325)], "今天天气不错", "high")
+        ok, detail = self.verify(
+            [self.IDENTITY, self.NEW_CHAT, self.GARBLED, noise], composer_image())
+        self.assertTrue(ok, detail)
+
+    def test_unusable_confidence_label_outside_anchor_regions_does_not_block(self):
+        noise = ([(500, 400), (600, 400), (600, 425), (500, 425)], "智能助理", "high")
+        ok, detail = self.verify(
+            [self.IDENTITY, self.NEW_CHAT, self.GARBLED, noise], composer_image())
+        self.assertTrue(ok, detail)
+
+    def test_low_usable_confidence_body_row_keeps_threshold_strategy(self):
+        body = ([(210, 362), (320, 362), (320, 387), (210, 387)], "问问大圆", 0.5)
+        ok, detail = self.verify(
+            [self.IDENTITY, self.NEW_CHAT, self.GARBLED, body], composer_image())
+        self.assertTrue(ok, detail)
+
+    def test_missing_send_square_fails_with_insufficient_evidence(self):
+        ok, detail = self.verify([self.IDENTITY, self.NEW_CHAT, self.GARBLED],
+                                 composer_image(send=False))
+        self.assertFalse(ok)
+        self.assertIn("结构不完整", detail)
+
+    def test_two_bordered_boxes_are_ambiguous(self):
+        ok, detail = self.verify([self.IDENTITY, self.NEW_CHAT, self.GARBLED],
+                                 composer_image(second_box=True))
+        self.assertFalse(ok)
+        self.assertIn("歧义", detail)
+
+
+class SidebarVisualEntryTests(unittest.TestCase):
+    """The sidebar OCR fallback must never let an unusable-confidence label
+    silently swallow a name conflict and produce a pseudo-unique target."""
+
+    WINDOW = Window(("hwnd", 1), "企业微信-智能助理", (0, 0, 900, 700), 1)
+    CROP = Image.new("RGB", (110, 700), (255, 255, 255))
+    ASSISTANT_ROW = ([(30, 60), (150, 60), (150, 100), (30, 100)], "智能助理", "0.95")
+
+    def entry_with(self, rows):
+        desktop = WindowsDesktop.__new__(WindowsDesktop)
+        desktop._display_regions = Mock(return_value=[self.WINDOW.box])
+        desktop.require_foreground = Mock()
+        desktop.prepare_screen_capture = Mock()
+        desktop.ocr = Mock(return_value=(rows, None))
+        with (
+            patch.dict(sys.modules, {"rapidocr_onnxruntime": NS(RapidOCR=Mock())}),
+            patch.object(ImageGrab, "grab", return_value=self.CROP),
+        ):
+            return desktop.visual_entry(self.WINDOW)
+
+    def test_unusable_confidence_duplicate_label_never_yields_a_unique_target(self):
+        duplicate = ([(30, 130), (150, 130), (150, 170), (30, 170)], "智能助理", "high")
+        self.assertIsNone(self.entry_with([self.ASSISTANT_ROW, duplicate]))
+
+    def test_unusable_confidence_unrelated_text_does_not_block(self):
+        noise = ([(30, 130), (150, 130), (150, 170), (30, 170)], "设置", "high")
+        entry = self.entry_with([self.ASSISTANT_ROW, noise])
+        self.assertIsNotNone(entry)
+        self.assertTrue(entry.named({"智能助理"}))
+
+    def test_excluded_label_with_unusable_confidence_does_not_block(self):
+        excluded = ([(30, 130), (150, 130), (150, 170), (30, 170)], "大圆", "high")
+        entry = self.entry_with([self.ASSISTANT_ROW, excluded])
+        self.assertIsNotNone(entry)
+        self.assertTrue(entry.named({"智能助理"}))
+
+    def test_low_usable_confidence_label_keeps_threshold_strategy(self):
+        low = ([(30, 130), (150, 130), (150, 170), (30, 170)], "智能助理", 0.5)
+        entry = self.entry_with([self.ASSISTANT_ROW, low])
+        self.assertIsNotNone(entry)
+        self.assertTrue(entry.named({"智能助理"}))
+
+
+class ComposerStructureTests(unittest.TestCase):
+    """The in-memory composer detector uses only relative geometry and color
+    structure: border, dark bottom-left tools, blue send square."""
+
+    def test_sample_proportions_detect_exactly_one_box_with_tool_layout(self):
+        image = composer_image()
+        boxes = visual_composer_boxes(image)
+        self.assertEqual(len(boxes), 1)
+        fx1, fy1, fx2, fy2 = boxes[0]
+        self.assertTrue(0.25 < fx1 < 0.35 and 0.93 < fx2 < 1.0)
+        self.assertTrue(0.70 < fy1 < 0.80 and 0.93 < fy2 < 1.0)
+        self.assertTrue(composer_tool_layout(image, boxes[0]))
+
+    def test_borderless_white_area_is_not_a_box(self):
+        self.assertEqual(visual_composer_boxes(composer_image(border=False)), [])
+
+    def test_non_white_interior_is_not_a_box(self):
+        self.assertEqual(visual_composer_boxes(composer_image(white=False)), [])
+
+    def test_left_nav_separator_alone_is_not_a_box(self):
+        image = composer_image(border=False, toolbar=False, tools=False, send=False)
+        ImageDraw.Draw(image).line([70, 120, 70, 230], fill=(230, 231, 232))
+        self.assertEqual(visual_composer_boxes(image), [])
+
+    def test_two_bordered_boxes_are_both_reported(self):
+        self.assertGreaterEqual(len(visual_composer_boxes(composer_image(second_box=True))), 2)
+
+    def test_missing_send_square_fails_tool_layout(self):
+        image = composer_image(send=False)
+        boxes = visual_composer_boxes(image)
+        self.assertEqual(len(boxes), 1)
+        self.assertFalse(composer_tool_layout(image, boxes[0]))
+
+    def test_wrong_colored_send_square_fails_tool_layout(self):
+        image = composer_image(send=False)
+        draw = ImageDraw.Draw(image)
+        draw.rounded_rectangle([269, 211, 289, 231], radius=5, fill=(150, 150, 150))
+        boxes = visual_composer_boxes(image)
+        self.assertEqual(len(boxes), 1)
+        self.assertFalse(composer_tool_layout(image, boxes[0]))
+
+    def test_missing_left_tools_fail_tool_layout(self):
+        image = composer_image(tools=False)
+        boxes = visual_composer_boxes(image)
+        self.assertEqual(len(boxes), 1)
+        self.assertFalse(composer_tool_layout(image, boxes[0]))
+
+    def test_external_strip_not_required_for_internal_tools(self):
+        image = composer_image(toolbar=False)
+        boxes = visual_composer_boxes(image)
+        self.assertEqual(len(boxes), 1)
+        self.assertTrue(composer_tool_layout(image, boxes[0]))
+
+
+class ComposerPlaceholderTests(unittest.TestCase):
+    BOX = (0, 0, 900, 720)
+
+    def test_garbled_long_placeholder_and_exact_labels_match_prefix(self):
+        rows = [
+            ("问问大圆输使用技能和机器", (300, 555, 510, 575)),
+            ("输入你想总结", (300, 555, 400, 575)),
+            ("问问大圆", (300, 555, 400, 575)),
+        ]
+        self.assertEqual(len(composer_placeholder_candidates(rows, self.BOX)), 3)
+
+    def test_body_above_bottom_half_and_left_nav_rows_are_excluded(self):
+        rows = [
+            ("问问大圆今天开会了吗", (210, 100, 430, 125)),
+            ("问问大圆", (20, 90, 120, 118)),
+        ]
+        self.assertEqual(composer_placeholder_candidates(rows, self.BOX), [])
+
+    def test_unrelated_text_does_not_match(self):
+        rows = [("请帮我总结", (300, 600, 400, 620))]
+        self.assertEqual(composer_placeholder_candidates(rows, self.BOX), [])
+
+
+class ConfidenceCompatibilityTests(unittest.TestCase):
+    def test_string_confidences_are_coerced(self):
+        self.assertEqual(confidence_value("0.8652248841065627"), 0.8652248841065627)
+        self.assertEqual(confidence_value("0.75"), 0.75)
+        self.assertEqual(confidence_value(0.75), 0.75)
+        self.assertEqual(confidence_value(1), 1.0)
+
+    def test_unusable_confidences_are_rejected(self):
+        for value in ("high", "", "1.2", -0.1, float("nan"), float("inf"), None, object()):
+            self.assertIsNone(confidence_value(value), value)
+
+
 class LongAssistantRunTests(unittest.TestCase):
     def setUp(self):
         self.elapsed = 0.0
@@ -359,6 +1244,16 @@ def screen_rect(x, y, width, height):
 
 
 class WindowEnlargementTests(unittest.TestCase):
+    def test_windows_hotkey_default_and_explicit_overrides(self):
+        modules = {name: Mock() for name in ("interception", "pyperclip", "uiautomation")}
+        with patch.dict(sys.modules, modules), patch.object(desktop_api.ctypes, "WinDLL", create=True):
+            self.assertEqual(WindowsDesktop(None).shortcut_name, "double-ctrl")
+            self.assertEqual(WindowsDesktop("shift-alt-d").shortcut_name, "shift-alt-d")
+            disabled = WindowsDesktop("off")
+        disabled.require_foreground = Mock()
+        self.assertFalse(disabled.shortcut(MAIN))
+        modules["interception"].press.assert_not_called()
+
     def test_mac_uses_the_work_area_of_the_current_display_without_full_screen(self):
         desktop = MacDesktop.__new__(MacDesktop)
         primary = NS(frame=lambda: screen_rect(0, 0, 1440, 900))
@@ -482,6 +1377,72 @@ class AssistantCliTests(unittest.TestCase):
             self.assertEqual(desktop.actions, ["shortcut"])
             self.assertEqual(len(list(Path(path).glob("*/trace.jsonl"))), 1)
 
+    def test_entry_only_visual_entry_fails_safe_without_editor_evidence(self):
+        desktop = FakeDesktop()
+        popup = Window("win-assistant", "企业微信-智能助理", (0, 0, 900, 700))
+        desktop.active = popup
+        desktop.assistant_titles = set(WindowsDesktop.assistant_titles)
+        desktop.controls = lambda window: []
+        desktop.visual_page = (False, "助理标识 1、新建会话 1、输入区 1；未发现输入框结构证据（边框与工具布局），按证据不足停止")
+        with tempfile.TemporaryDirectory() as path:
+            code, output = self.invoke(desktop, "--entry-only", "--screenshot-dir", path)
+            self.assertEqual(code, 1, output)
+            self.assertIn("企微采集停止", output)
+            self.assertIn("视觉验证", output)
+            self.assertEqual(desktop.actions, [])
+            trace = next(Path(path).glob("*/trace.jsonl")).read_text(encoding="utf-8")
+            self.assertIn('"method": "visual_page"', trace)
+            self.assertIn('"status": "failed"', trace)
+
+    def test_entry_only_visual_entry_succeeds_with_editor_evidence(self):
+        desktop = FakeDesktop()
+        popup = Window("win-assistant", "企业微信-智能助理", (0, 0, 900, 700))
+        desktop.active = popup
+        desktop.assistant_titles = set(WindowsDesktop.assistant_titles)
+        desktop.controls = lambda window: []
+        desktop.visual_page = (True, "助理标识 1、新建会话 1、输入区 0；输入框结构（边框、工具布局）与占位文字交叉验证一致，视觉入口验证通过")
+        with tempfile.TemporaryDirectory() as path:
+            code, output = self.invoke(desktop, "--entry-only", "--screenshot-dir", path)
+            self.assertEqual(code, 0, output)
+            self.assertIn("已确认大圆窗口", output)
+            self.assertIn("视觉验证", output)
+            self.assertEqual(desktop.actions, [])
+            trace = next(Path(path).glob("*/trace.jsonl")).read_text(encoding="utf-8")
+            self.assertIn('"method": "visual_page"', trace)
+            self.assertIn('"status": "verified"', trace)
+
+    def test_entry_only_with_title_only_controls_runs_visual_and_logs_desensitized(self):
+        desktop = FakeDesktop()
+        popup = Window("win-assistant", "企业微信-智能助理", (0, 0, 900, 700))
+        desktop.active = popup
+        desktop.assistant_titles = set(WindowsDesktop.assistant_titles)
+        desktop.controls = lambda window: [control((), "text", "企业微信-智能助理",
+                                                  box=(10, 5, 210, 30))]
+        desktop.visual_page = (True, "助理标识 1、新建会话 1、输入区 0；输入框结构（边框、工具布局）与占位文字交叉验证一致，视觉入口验证通过")
+        with tempfile.TemporaryDirectory() as path:
+            code, output = self.invoke(desktop, "--entry-only", "--screenshot-dir", path)
+            self.assertEqual(code, 0, output)
+            self.assertIn("视觉验证", output)
+            self.assertEqual(desktop.actions, [])
+            trace = next(Path(path).glob("*/trace.jsonl")).read_text(encoding="utf-8")
+            self.assertIn('"method": "visual_page"', trace)
+            self.assertIn('"status": "verified"', trace)
+            self.assertIn('"role_counts"', trace)
+            self.assertIn('"control_total"', trace)
+            self.assertNotIn("企业微信-智能助理", trace)
+
+    def test_probe_only_records_desensitized_counts_and_listing_scope(self):
+        desktop = FakeDesktop()
+        desktop.active = MAIN
+        with tempfile.TemporaryDirectory() as path:
+            code, output = self.invoke(desktop, "--probe-only", "--screenshot-dir", path)
+            self.assertEqual(code, 0, output)
+            trace = next(Path(path).glob("*/trace.jsonl")).read_text(encoding="utf-8")
+            self.assertIn("control_listing_scope", trace)
+            self.assertIn('"role_counts"', trace)
+            self.assertIn('"control_total"', trace)
+            self.assertNotIn("助理", trace)
+
     def test_default_full_mode_outputs_verified_result_and_cleans_own_run(self):
         desktop = FakeDesktop()
         with tempfile.TemporaryDirectory() as path:
@@ -495,7 +1456,7 @@ class AssistantCliTests(unittest.TestCase):
             )
             self.assertEqual(code, 0, output)
             self.assertIn(ANSWER, output)
-            self.assertEqual(json.loads(output_json.read_text())["fingerprint"], FINGERPRINT)
+            self.assertEqual(json.loads(output_json.read_text(encoding="utf-8"))["fingerprint"], FINGERPRINT)
             self.assertEqual(sibling.read_text(encoding="utf-8"), "keep")
             self.assertEqual(list(base.glob("*/trace.jsonl")), [])
 

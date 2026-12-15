@@ -3816,7 +3816,9 @@ def write_json(
 
 
 def run_assistant_mode(args: argparse.Namespace) -> int:
-    from wecom_assistant import AssistantError, AssistantPending, AssistantRun, make_desktop
+    from wecom_assistant import (
+        AssistantError, AssistantPending, AssistantRun, control_diagnostics, make_desktop,
+    )
 
     if args.screenshot_dir:
         _require_explicit_output_dir(args.screenshot_dir, "assistant")
@@ -3833,21 +3835,22 @@ def run_assistant_mode(args: argparse.Namespace) -> int:
     fingerprint = args.resume_fingerprint or ""
     try:
         desktop = make_desktop(args)
+        run = AssistantRun(desktop, trace, args)
         if args.probe_only:
             for window in desktop.windows():
                 controls = desktop.controls(window)
                 trace.log(
                     stage="probe", bounds=window.box,
-                    assistant=AssistantRun.assistant_page(window, controls),
-                    controls=[
-                        {"role": c.role, "bounds": c.box, "enabled": c.enabled}
-                        for c in controls if c.role in {"editor", "button"}
-                    ],
+                    assistant=run.assistant_page(window, controls),
+                    control_listing_scope=(
+                        "脱敏样本（去重限量）：仅角色、边界与可用状态；"
+                        "角色计数覆盖全部控件，不含名称、文本或取值"
+                    ),
+                    **control_diagnostics(controls),
                 )
             print(f"企微：已完成只读窗口探针。诊断保留在 {run_dir}", flush=True)
             return 0
 
-        run = AssistantRun(desktop, trace, args)
         _print_countdown(3)
         try:
             if args.resume_fingerprint:
@@ -3857,7 +3860,8 @@ def run_assistant_mode(args: argparse.Namespace) -> int:
                 window = run.open()
                 if args.entry_only:
                     trace.log(stage=run.stage, event="assistant_window_verified")
-                    print(f"企微：已确认大圆窗口。没有输入或生成。诊断保留在 {run_dir}", flush=True)
+                    verified_by = "视觉验证" if run.visual_only else "原生控件验证"
+                    print(f"企微：已确认大圆窗口（{verified_by}）。没有输入或生成。诊断保留在 {run_dir}", flush=True)
                     return 0
                 fingerprint = generate_fingerprint()
                 prompt = make_fingerprint_instruction(fingerprint) + "\n" + load_prompt(args)
@@ -3918,7 +3922,7 @@ def main() -> int:
     parser.add_argument("--entry-only", action="store_true",
                         help="Supervised entry acceptance: open and verify the Assistant without submitting a prompt.")
     parser.add_argument("--assistant-hotkey", choices=["off", "double-option", "double-ctrl", "shift-alt-d"],
-                        help="Verified local Assistant shortcut. Default: double-option on macOS, off on Windows.")
+                        help="Assistant shortcut. Default: double-option on macOS, double-ctrl on Windows. Use off for sidebar-only.")
     parser.add_argument("--assistant-enter-sends", action="store_true",
                         help="Allow Enter in the verified composer when this client has been verified to send with Enter.")
     parser.add_argument("--assistant-context", action="append", default=[], metavar="LABEL",

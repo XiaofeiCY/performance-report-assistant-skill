@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -9,8 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from wecom_assistant import (
-    ASSISTANT_LABELS, AssistantError, Control, Window, inside, label, same_window,
-    unique,
+    ASSISTANT_LABELS, NEW_CHAT, AssistantError, Control, Window, inside, label,
+    same_window, unique,
 )
 
 
@@ -39,6 +40,217 @@ def overlap_area(first: tuple[int, int, int, int], second: tuple[int, int, int, 
     return max(0, min(right, other_right) - max(left, other_left)) * max(
         0, min(bottom, other_bottom) - max(top, other_top)
     )
+
+
+VISUAL_IDENTITY_LABELS = frozenset({"智能助理", "智能助理大圆", "大圆"})
+VISUAL_COMPOSER_LABELS = frozenset({"问问大圆", "输入你想总结"})
+VISUAL_COMPOSER_PREFIXES = ("问问大圆", "输入")
+VISUAL_CONFIDENCE = 0.75
+# Hidden windows also appear in the Z chain. Bound work independently of
+# cycle detection, and never accept a partially checked chain.
+OCCLUSION_SCAN_LIMIT = 2048
+COMPOSER_BORDER = (230, 231, 232)
+
+
+def confidence_value(value: Any) -> float | None:
+    """Coerce an OCR confidence to a finite float in [0, 1]; None when unusable.
+
+    RapidOCR 1.2.3 returns string confidences; comparing them with the float
+    threshold raises TypeError. A value that cannot be trusted is never
+    treated as a pass.
+    """
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or not 0.0 <= number <= 1.0:
+        return None
+    return number
+
+
+def _longest_run(matched: Any) -> tuple[int, int]:
+    """Start index and length of the longest run of truthy values."""
+    best = best_start = current = current_start = 0
+    for index, value in enumerate(matched):
+        if value:
+            current += 1
+            if current > best:
+                best, best_start = current, index - current + 1
+        else:
+            current = 0
+    return best_start, best
+
+
+def _border_mask(image: Any) -> Any:
+    import numpy
+
+    array = numpy.asarray(image.convert("RGB")).astype(int)
+    return numpy.abs(array - numpy.array(COMPOSER_BORDER)).sum(axis=2) <= 12
+
+
+def _edge_column(mask: Any, expected: int, top: int, bottom: int, side: str) -> int | None:
+    """Border column near a horizontal border endpoint that covers the box
+    height; prefers the outermost column ("left"/"right")."""
+    matched = {}
+    span = bottom - top - 3
+    if span <= 0:
+        return None
+    for column in range(max(0, expected - 12), min(mask.shape[1], expected + 13)):
+        covered = int(mask[top + 2:bottom - 2, column].sum())
+        if covered / span >= 0.6:
+            matched[column] = covered
+    if not matched:
+        return None
+    return min(matched) if side == "left" else max(matched)
+
+
+def visual_composer_boxes(image: Any) -> list[tuple[float, float, float, float]]:
+    """Detect bordered white boxes in the bottom half of the capture.
+
+    A box needs horizontal border rows spanning at least 35% of the capture
+    width, matching vertical border edges, and a white interior. Relative
+    bounds (fractions of the capture) are returned; no absolute coordinates
+    are assumed.
+    """
+    import numpy
+
+    mask = _border_mask(image)
+    height, width = mask.shape
+    if width < 60 or height < 60:
+        return []
+    minimum_run = width * 0.35
+    hrows = []
+    for y in range(height // 2, height):
+        start, length = _longest_run(mask[y, width // 5:])
+        if length >= minimum_run:
+            hrows.append((y, start + width // 5, start + width // 5 + length - 1))
+    array = numpy.asarray(image.convert("RGB")).astype(int)
+    boxes = []
+    for index, (top, start, end) in enumerate(hrows):
+        for bottom, _, _ in hrows[index + 1:]:
+            if bottom - top < height * 0.06:
+                continue
+            left = _edge_column(mask, start, top, bottom, "left")
+            right = _edge_column(mask, end, top, bottom, "right")
+            if left is None or right is None or right - left < width * 0.3:
+                continue
+            interior = array[top + 2:bottom - 2, left + 2:right - 2]
+            if interior.size == 0:
+                continue
+            white = (numpy.abs(interior - 255).sum(axis=2) <= 12).mean()
+            if white < 0.85:
+                continue
+            boxes.append((left / width, top / height, right / width, bottom / height))
+    return boxes
+
+
+def composer_tool_layout(image: Any, box: tuple[float, float, float, float]) -> bool:
+    """Verify the observed tool layout around a composer box: a tool strip
+    right above the top border, dark tool icons at the bottom-left inside,
+    and one compact blue send square with a white glyph at the bottom-right.
+    """
+    import numpy
+
+    array = numpy.asarray(image.convert("RGB")).astype(int)
+    height, width = array.shape[:2]
+    left, top = round(box[0] * width), round(box[1] * height)
+    right, bottom = round(box[2] * width), round(box[3] * height)
+    box_height, box_width = bottom - top, right - left
+    if box_height < 8 or box_width < 8:
+        return False
+    inner = array[top + box_height // 2:bottom - 2, left + 3:right - 3]
+    if inner.size == 0:
+        return False
+    middle = inner.shape[1] // 2
+    left_half = inner[:, :middle]
+    dark = (left_half.max(axis=2) <= 150) & (left_half.max(axis=2) - left_half.min(axis=2) <= 60)
+    if int(dark.sum()) < 20:
+        return False
+    right_half = inner[:, middle:]
+    blue = (right_half[..., 2] - right_half[..., 0] >= 75) & (right_half[..., 2] - right_half[..., 1] >= 35)
+    blue_count = int(blue.sum())
+    if blue_count < 40:
+        return False
+    ys, xs = numpy.where(blue)
+    blob_width = int(xs.max() - xs.min()) + 1
+    blob_height = int(ys.max() - ys.min()) + 1
+    if not (box_width * 0.02 <= blob_width <= box_width * 0.12 and 0.5 <= blob_width / blob_height <= 1.8):
+        return False
+    if blue_count / (blob_width * blob_height) < 0.5:
+        return False
+    if ((xs.min() + xs.max()) / 2 < right_half.shape[1] * 0.6
+            or (ys.min() + ys.max()) / 2 < inner.shape[0] * 0.45):
+        return False
+    glyph_x1 = left + 3 + middle + int(xs.min())
+    glyph_y1 = top + box_height // 2 + int(ys.min())
+    glyph = numpy.abs(array[glyph_y1:glyph_y1 + blob_height, glyph_x1:glyph_x1 + blob_width] - 255).sum(axis=2) <= 30
+    return float(glyph.mean()) >= 0.02 and int(glyph.sum()) >= 10
+
+
+def composer_placeholder_candidates(
+        rows: list[tuple[str, tuple[int, int, int, int]]],
+        box: tuple[int, int, int, int]) -> list[tuple[str, tuple[int, int, int, int]]]:
+    """Placeholder-prefix OCR rows in the bottom half, outside the left
+    navigation zone. Prefix matching alone never proves a composer — the
+    caller must require an independent editor-structure match."""
+    left, top, right, bottom = box
+    width, height = right - left, bottom - top
+    return [
+        (normalized, candidate) for normalized, candidate in rows
+        if normalized.startswith(VISUAL_COMPOSER_PREFIXES)
+        and candidate[1] >= top + height // 2 and candidate[0] >= left + width // 5
+    ]
+
+
+def visual_assistant_anchors(rows: list[tuple[str, tuple[int, int, int, int]]],
+                             box: tuple[int, int, int, int]) -> tuple[int, int, int]:
+    """Count OCR anchor candidates per region: assistant identity, new chat,
+    composer-placeholder candidates.
+
+    Geometry conventions mirror the native checks: identity in the top-left
+    quarter, new chat in the left navigation fifth. A composer candidate is
+    every exact placeholder label in the bottom half, outside the left
+    navigation zone; conflicts are preserved and never filtered by row order.
+    A candidate count alone cannot confirm an editable composer — the caller
+    must add independent editor-structure evidence.
+    """
+    left, top, right, bottom = box
+    width, height = right - left, bottom - top
+    identity = new_chat = composer = 0
+    for normalized, candidate in rows:
+        if not inside(candidate, box):
+            continue
+        if (normalized in VISUAL_IDENTITY_LABELS
+                and candidate[0] < left + width // 4 and candidate[1] < top + height // 5):
+            identity += 1
+        elif normalized in NEW_CHAT and candidate[0] < left + width // 5:
+            new_chat += 1
+        elif (normalized in VISUAL_COMPOSER_LABELS
+                and candidate[1] >= top + height // 2
+                and candidate[0] >= left + width // 5):
+            composer += 1
+    return identity, new_chat, composer
+
+
+def visual_anchor_relevant(normalized: str, candidate: tuple[int, int, int, int],
+                           box: tuple[int, int, int, int]) -> bool:
+    """Whether an OCR row would be counted by the visual anchor checks
+    (identity, new chat, or a composer placeholder candidate). A row with an
+    unusable confidence that could otherwise affect a uniqueness count must
+    stop the verification instead of being silently dropped."""
+    left, top, right, bottom = box
+    width, height = right - left, bottom - top
+    if not inside(candidate, box):
+        return False
+    if (normalized in VISUAL_IDENTITY_LABELS
+            and candidate[0] < left + width // 4
+            and candidate[1] < top + height // 5):
+        return True
+    if normalized in NEW_CHAT and candidate[0] < left + width // 5:
+        return True
+    return (normalized.startswith(VISUAL_COMPOSER_PREFIXES)
+            and candidate[1] >= top + height // 2
+            and candidate[0] >= left + width // 5)
 
 
 def mac_send_icon_matches(image: Any) -> bool:
@@ -70,8 +282,14 @@ class MacWindowKey:
 
 
 class Desktop:
+    assistant_titles = frozenset({"智能助理", "智能助理大圆", "大圆"})
+
     def __init__(self) -> None:
         self.ocr = None
+
+    def visual_assistant_page(self, window: Window) -> tuple[bool, str] | None:
+        """Read-only OCR page verification; None means unsupported on this platform."""
+        return None
 
     def require_foreground(self, expected: Window) -> None:
         current = self.foreground()
@@ -114,8 +332,15 @@ class Desktop:
             return candidates[0]
         return None
 
+    def _capture_region(self, box: tuple[int, int, int, int]) -> Any:
+        from PIL import ImageGrab
+        return ImageGrab.grab(bbox=box)
+
     def visual_entry(self, window: Window) -> Control | None:
-        """Fallback for an inaccessible sidebar control. Scan only its visible crop."""
+        """Fallback for an inaccessible sidebar control. Scan only its visible crop.
+
+        A sidebar label with an unusable confidence stops the fallback instead
+        of silently hiding a possible name conflict."""
         self.require_foreground(window)
         try:
             from PIL import ImageGrab
@@ -129,7 +354,7 @@ class Desktop:
         height = bottom - top
         if width < 20 or height < 50:
             return None
-        image = ImageGrab.grab(bbox=(left, top, left + width, bottom))
+        image = self._capture_region((left, top, left + width, bottom))
         scale_x = width / (image.width * 3)
         scale_y = height / (image.height * 3)
         if self.ocr is None:
@@ -141,18 +366,30 @@ class Desktop:
         rows, _ = self.ocr(numpy.asarray(enlarged))
         self.require_foreground(window)
         candidates = {}
+        unusable_label = False
         for points, text, confidence in rows or ():
-            if (label(text) not in ASSISTANT_LABELS or confidence < 0.75
-                    or label(text) == "大圆"):
+            name = label(text)
+            if name not in ASSISTANT_LABELS or name == "大圆":
                 continue
+            score = confidence_value(confidence)
             xs = [p[0] for p in points]
             ys = [p[1] for p in points]
             box = (
                 left + round(min(xs) * scale_x), top + round(min(ys) * scale_y),
                 left + round(max(xs) * scale_x), top + round(max(ys) * scale_y),
             )
+            if score is None:
+                # A dropped label could hide a name conflict and yield a
+                # pseudo-unique clickable target.
+                if inside(box, (left, top, left + width, top + height)):
+                    unusable_label = True
+                continue
+            if score < 0.75:
+                continue
             if inside(box, (left, top, left + width, top + height)):
-                candidates[box] = Control((), "button", (label(text),), "", box, None)
+                candidates[box] = Control((), "button", (name,), "", box, None)
+        if unusable_label:
+            return None
         return unique(list(candidates.values()), "侧栏助理文字")
 
 
@@ -523,6 +760,8 @@ class MacDesktop(Desktop):
 
 
 class WindowsDesktop(Desktop):
+    assistant_titles = Desktop.assistant_titles | frozenset({"企业微信-智能助理"})
+
     def __init__(self, shortcut: str | None):
         super().__init__()
         try:
@@ -531,7 +770,7 @@ class WindowsDesktop(Desktop):
             import uiautomation as auto
         except ImportError as exc:
             raise AssistantError("缺少 Windows 桌面依赖或 Interception 驱动模块") from exc
-        self.shortcut_name = shortcut or "off"
+        self.shortcut_name = shortcut or "double-ctrl"
         if self.shortcut_name not in {"off", "double-ctrl", "shift-alt-d"}:
             raise AssistantError("Windows 的助理快捷键支持 off、double-ctrl 或 shift-alt-d")
         self.auto = auto
@@ -550,6 +789,8 @@ class WindowsDesktop(Desktop):
         self.user.GetForegroundWindow.restype = wintypes.HWND
         self.user.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
         self.user.GetAncestor.restype = wintypes.HWND
+        self.user.GetWindow.argtypes = (wintypes.HWND, wintypes.UINT)
+        self.user.GetWindow.restype = wintypes.HWND
         self.user.WindowFromPoint.argtypes = (wintypes.POINT,)
         self.user.WindowFromPoint.restype = wintypes.HWND
         self.user.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
@@ -680,6 +921,181 @@ class WindowsDesktop(Desktop):
                 # A destroyed UIA node is no longer a usable target.
                 continue
         return controls
+
+    def _display_regions(self) -> list[tuple[int, int, int, int]]:
+        """Physical desktop coordinates in the same DPI context as GetWindowRect."""
+        regions = []
+        callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HANDLE, wintypes.HDC,
+                                      ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+
+        @callback
+        def visit(_monitor, _dc, rect, _data):
+            bounds = rect.contents
+            regions.append((bounds.left, bounds.top, bounds.right, bounds.bottom))
+            return True
+
+        if not self.user.EnumDisplayMonitors(None, None, visit, 0):
+            raise AssistantError("无法核实显示器边界")
+        return regions
+
+    def _capture_region(self, box: tuple[int, int, int, int]) -> Any:
+        from PIL import ImageGrab
+
+        left, top, right, bottom = box
+        # Subtract visible monitor rectangles. Virtual desktop bounds alone
+        # include gaps between staggered monitors, which Pillow fills black.
+        uncovered = [box]
+        for x1, y1, x2, y2 in self._display_regions():
+            remaining = []
+            for a, b, c, d in uncovered:
+                x, y, u, v = max(a, x1), max(b, y1), min(c, x2), min(d, y2)
+                if x >= u or y >= v:
+                    remaining.append((a, b, c, d))
+                    continue
+                for part in ((a, b, c, y), (a, v, c, d), (a, y, x, v), (u, y, c, v)):
+                    if part[0] < part[2] and part[1] < part[3]:
+                        remaining.append(part)
+            uncovered = remaining
+        if uncovered:
+            raise AssistantError("截图区域超出可见显示范围或跨越显示器间隙")
+        try:
+            # Pillow subtracts the virtual desktop origin itself, including
+            # negative offsets. Only the requested crop reaches the caller.
+            image = ImageGrab.grab(bbox=box, all_screens=True)
+        except (OSError, ValueError) as exc:
+            raise AssistantError("Windows 区域截图失败") from exc
+        if image.size != (right - left, bottom - top):
+            raise AssistantError("截图尺寸与目标区域不一致")
+        if image.getbbox() is None:
+            raise AssistantError("目标区域截图全黑")
+        return image
+
+    def _occluded(self, window: Window) -> str | None:
+        """Detect any visible window above the target in the z-order whose
+        rectangle overlaps the target, including partial occlusion.
+
+        GW_HWNDPREV walks toward the top of the z-order. An unreadable
+        rectangle or a chain longer than the scan limit means safety cannot
+        be confirmed and stops the verification.
+        """
+        left, top, right, bottom = window.box
+        above = self.user.GetWindow(window.native, 3)  # GW_HWNDPREV: the next window above in the z-order
+        seen = {window.native}
+        while above:
+            if above in seen:
+                return "上方窗口遍历出现循环"
+            if len(seen) > OCCLUSION_SCAN_LIMIT:
+                return "上方窗口遍历达到上限"
+            seen.add(above)
+            if self.user.IsWindowVisible(above):
+                rect = wintypes.RECT()
+                if not self.user.GetWindowRect(above, ctypes.byref(rect)):
+                    return "上方窗口矩形读取失败"
+                if (rect.left < right and rect.right > left
+                        and rect.top < bottom and rect.bottom > top):
+                    return "上方可见窗口矩形相交"
+            above = self.user.GetWindow(above, 3)
+        return None
+
+    def visual_assistant_page(self, window: Window, *, evidence=None) -> tuple[bool, str] | None:
+        """OCR page verification used only when UIA exposes no usable controls.
+
+        Verifies in memory the assistant identity and new-chat anchors, then
+        requires an independent composer structure: exactly one bordered white
+        box in the bottom half with the observed tool layout (dark tools bottom-left, one blue send square bottom-right) and
+        exactly one placeholder-prefix text row inside it. Text alone never
+        confirms a composer; every missing piece fails safe. A candidate row
+        with an unusable confidence that would affect an anchor uniqueness
+        count stops the verification instead of being dropped. Nothing is
+        saved and no clickable control is produced. Stops on focus loss,
+        occlusion, or ambiguity.
+        """
+        try:
+            from PIL import ImageGrab
+            from rapidocr_onnxruntime import RapidOCR
+        except ImportError:
+            return False, "缺少视觉验证依赖"
+        self.require_foreground(window)
+        self.prepare_screen_capture()
+        left, top, right, bottom = window.box
+        width, height = right - left, bottom - top
+        if width < 200 or height < 200:
+            return False, "窗口尺寸不足，未执行视觉验证"
+        obstruction = self._occluded(window)
+        if obstruction:
+            return False, f"截图前遮挡检查未通过（{obstruction}），未执行视觉验证"
+        try:
+            image = self._capture_region(window.box)
+        except AssistantError as exc:
+            return False, str(exc)
+        self.require_foreground(window)
+        if self.ocr is None:
+            self.ocr = RapidOCR()
+        import numpy
+
+        enlarged = image.convert("RGB").resize((image.width * 3, image.height * 3))
+        rows, _ = self.ocr(numpy.asarray(enlarged))
+        self.require_foreground(window)
+        obstruction = self._occluded(window)
+        if obstruction:
+            return False, f"识别后遮挡检查未通过（{obstruction}），结果作废"
+        scale_x = width / (image.width * 3)
+        scale_y = height / (image.height * 3)
+        candidates = []
+        unusable_conflicts = []
+        for points, text, confidence in rows or ():
+            score = confidence_value(confidence)
+            xs = [point[0] for point in points]
+            ys = [point[1] for point in points]
+            candidate = (
+                left + round(min(xs) * scale_x), top + round(min(ys) * scale_y),
+                left + round(max(xs) * scale_x), top + round(max(ys) * scale_y),
+            )
+            if score is None:
+                # A dropped candidate could hide a name conflict that the
+                # anchor counts must preserve.
+                if visual_anchor_relevant(label(text), candidate, (left, top, right, bottom)):
+                    unusable_conflicts.append((label(text), candidate))
+                continue
+            if score < VISUAL_CONFIDENCE:
+                continue
+            candidates.append((label(text), candidate))
+        identity, new_chat, composer = visual_assistant_anchors(
+            candidates, (left, top, right, bottom))
+        counts = f"助理标识 {identity}、新建会话 {new_chat}、输入区 {composer}"
+        if identity != 1 or new_chat != 1:
+            return False, counts
+        boxes = visual_composer_boxes(image)
+        if not boxes:
+            return False, counts + "；未发现输入框结构证据（边框与工具布局），按证据不足停止"
+        if len(boxes) > 1:
+            return False, counts + "；发现多个疑似输入框结构，按歧义停止"
+        composer_box = boxes[0]
+        box_abs = (
+            left + round(composer_box[0] * width), top + round(composer_box[1] * height),
+            left + round(composer_box[2] * width), top + round(composer_box[3] * height),
+        )
+        if not composer_tool_layout(image, composer_box):
+            return False, counts + "；输入框结构不完整，缺少边框内工具布局证据，按证据不足停止"
+        # Suggestions above the border may also start with "输入". They cannot
+        # establish editor identity. A row straddling the border is ambiguous.
+        if any(not name.startswith(VISUAL_COMPOSER_PREFIXES) or overlap_area(rect, box_abs)
+               for name, rect in unusable_conflicts):
+            return False, counts + "；发现置信度无效的相关候选文字，无法排除同名冲突，按歧义停止"
+        placeholder_rows = [row for row in composer_placeholder_candidates(candidates, window.box)
+                            if overlap_area(row[1], box_abs)]
+        inside_rows = [row for row in placeholder_rows if inside(row[1], box_abs)]
+        if len(placeholder_rows) != 1 or not inside_rows:
+            if placeholder_rows:
+                return False, counts + "；占位文字候选存在同名冲突，按歧义停止"
+            return False, counts + "；输入框结构内缺少占位文字证据，按证据不足停止"
+        placeholder_box = placeholder_rows[0][1]
+        if placeholder_box[3] > box_abs[1] + (box_abs[3] - box_abs[1]) // 2:
+            return False, counts + "；占位文字位置与输入框结构不一致，按证据不足停止"
+        if evidence is not None:
+            # Caller-owned, transient frame. Never put pixels or OCR rows in trace.
+            evidence.update(image=image, rows=candidates, editor=box_abs, placeholder=placeholder_box)
+        return True, counts + "；输入框结构（边框、工具布局）与占位文字交叉验证一致，视觉入口验证通过"
 
     def prepare_screen_capture(self) -> None:
         pass
