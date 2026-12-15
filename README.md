@@ -4,8 +4,6 @@
 
 An open-source Claude Code / Codex skill, published as `performance-report-assistant-skill`, for turning weekly notes, git commits, work logs, and Excel templates into polished performance reports.
 
-Previously known as `anche-report-skill`.
-
 This skill is designed for people who need to write recurring work updates or performance reviews, especially when the final output must fit a fixed company spreadsheet template.
 
 ## What It Helps With
@@ -185,12 +183,11 @@ python scripts/resolve_report_period.py --period last-week --today 2026-06-09 --
 
 ## Search Keywords
 
-performance-report-assistant-skill, performance report assistant skill, performance report assistant, anche-report-skill, anche report skill, Claude Code skill, Codex skill, AI agent skill, performance review assistant, performance report skill, work report assistant, weekly report summarizer, Excel template filling, Chinese performance review, self-review generator, git commit work summary, stakeholder update, workplace report automation.
+performance-report-assistant-skill, performance report assistant skill, performance report assistant, Claude Code skill, Codex skill, AI agent skill, performance review assistant, performance report skill, work report assistant, weekly report summarizer, Excel template filling, Chinese performance review, self-review generator, git commit work summary, stakeholder update, workplace report automation.
 
 ## Limitations
 
-- Enterprise WeChat / WeCom reports cannot always be fetched automatically. Access depends on authorization, connectors, browser automation, or exported text.
-- Enterprise WeChat desktop collection defaults to the Intelligent Assistant (大圆) route on macOS and Windows. Live runs require explicit user authorization and active supervision. The collector stops when it cannot verify the window, the current response, or the copied result. The availability of client controls varies by version. [Setup and capabilities](performance-report-assistant/references/wecom-smart-summary-collector.md)
+- WeCom desktop collection defaults to Intelligent Assistant (大圆) on macOS and Windows. Each live run requires explicit authorization and active supervision. On Windows with limited UI Automation support, visual entry, new chat and draft readback passed on one client. Visual submission and result retrieval still need live validation. Use manual input when verification fails. [Setup and capabilities](performance-report-assistant/references/wecom-smart-summary-collector.md)
 - Complex Excel templates may still require human confirmation for cell mapping.
 - Excel filling supports `.xlsx`, `.xlsm` (macro-preserving), `.xltx`/`.xltm` (template to workbook). `.xls` is not supported and requires prior conversion.
 - The skill currently focuses on guided workflow and template-safe filling. More advanced automatic template scanning can be added later.

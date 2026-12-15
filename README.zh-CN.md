@@ -4,8 +4,6 @@
 
 一个开源的 Claude Code / Codex skill，仓库名为 `performance-report-assistant-skill`，用来把周报、git commit、工作记录和 Excel 模板整理成可提交的绩效汇报、工作总结或进度同步材料。
 
-旧仓库名为 `anche-report-skill`。
-
 这个 skill 面向所有需要定期写工作汇报的人，尤其适合最终输出必须填写到固定公司 Excel 模板里的场景。
 
 ## 能帮你做什么
@@ -170,12 +168,11 @@ python scripts/resolve_report_period.py --period 上周 --today 2026-06-09 --wee
 
 ## 搜索关键词
 
-performance-report-assistant-skill、performance report assistant skill、performance report assistant、anche-report-skill、anche report skill、Performance Report Assistant、Claude Code skill、Codex skill、AI agent skill、绩效汇报助手、绩效报告助手、工作汇报助手、周报总结、Excel 模板填写、中文绩效自评、述职材料、git commit 工作总结、stakeholder update、workplace report automation。
+performance-report-assistant-skill、performance report assistant skill、performance report assistant、Performance Report Assistant、Claude Code skill、Codex skill、AI agent skill、绩效汇报助手、绩效报告助手、工作汇报助手、周报总结、Excel 模板填写、中文绩效自评、述职材料、git commit 工作总结、stakeholder update、workplace report automation。
 
 ## 当前限制
 
-- 企业微信 / WeCom 周报不一定能自动读取，取决于授权、连接器、浏览器自动化能力或用户导出的文本。
-- 企业微信桌面采集默认经「智能助理 · 大圆」运行，支持 macOS 和 Windows 两套适配。真机运行需要用户逐次明确授权并在场监督。无法确认窗口、当期回答或复制结果时会停止并保留诊断。具体可用控件取决于客户端版本。[依赖、模式及验收状态](performance-report-assistant/references/wecom-smart-summary-collector.md)
+- 企微桌面采集默认使用智能助理「大圆」，支持 macOS 和 Windows。每次真机运行都需用户明确授权并在场监督。本机 Windows 视觉入口、新建会话和草稿回读已通过，提交及结果复制尚待真机验证。验证失败可手动提供结果。[依赖、模式及验收状态](performance-report-assistant/references/wecom-smart-summary-collector.md)
 - 复杂 Excel 模板仍然需要人工确认单元格映射。
 - Excel 填充支持 `.xlsx`、`.xlsm`（保留宏）、`.xltx`/`.xltm`（模板转工作簿），不支持 `.xls`（需先在 Excel 中另存）。
 - 当前版本重点是采访式流程和安全填写模板；更高级的自动模板扫描能力可以后续扩展。

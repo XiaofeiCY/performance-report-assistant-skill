@@ -56,7 +56,7 @@ After report type, audience, period, and template role are known, present this c
 1. 直接粘贴工作事项、周报草稿或补充说明
 2. 当前周期的文档、会议纪要、需求/工单、PR 或截图
 3. Git 本地仓库或仓库 URL（需要时再确认分支和 author）
-4. 企业微信智能总结（仅在你选择后，按监督式采集流程执行）
+4. 企业微信智能总结（默认使用智能助理「大圆」，需逐次授权并监督）
 5. 其他你指定的材料
 6. 暂无更多素材，先基于现有内容起草
 ```
@@ -95,8 +95,8 @@ Do not present a repository as the only or default evidence source. Do not auto-
 
 仅在用户明确要求采集企微智能总结时使用。不要自动触发。
 
-- 采集模式选择：完整自动（推荐路径）、探针诊断（`--probe-only`，只读）、半自动（`--semi-manual`）、仅生成提示词（`--prompt-only`）。
-- 首次采集或换了新窗口布局时建议先跑 `--probe-only`。
+- 可选择仅生成提示词（`--prompt-only`）、半自动（`--semi-manual`）、手动提供结果（`--manual-input`）或监督式桌面采集。
+- 大圆 `--probe-only` 只读检查控件，需要绝对路径 `--screenshot-dir`。`--entry-only` 验证入口。Windows 视觉交互分为 new、draft、collect，完整链路待真机验证。旧版智能总结仅通过 `--legacy-smart-summary` 启用。
 - 默认采集提示词来自 `scripts/collect_wecom_smart_summary.py` 的 `DEFAULT_PROMPT_BODY` 常量。展示给用户确认时，运行 `--prompt-only --period "<period>"` 获取脚本生成的规范提示词，不要自行编写或改写。
 - 企微采集结果标记为 `needs_user_confirmation`，生成报告前提醒用户确认。
 - 完整自动化前提清单、安全边界、诊断生命周期详见 `references/wecom-smart-summary-collector.md`。
@@ -200,16 +200,14 @@ Use these when the conversation is about to go wrong.
 
 ```
 执行企微智能总结采集前，请确认：
-- 你已登录企业微信 Windows 客户端；
-- 已打开目标聊天/群/范围所在界面；如果当前已在智能总结历史结果页，脚本会先点击 `+` 新建本次总结；
-- 你正在电脑前监督；
-- 允许脚本使用截图、OCR、Interception 输入和剪贴板读取；
-- 脚本不会发送、删除、编辑或转发任何消息；
-- 当前企微自动化仍处于本机验证/不稳定状态，只支持已验证的企微主界面、智能总结输入页和历史结果页新建恢复路径；
-- 脚本不会沿企微左侧菜单纵向扫描，也不会在未知区域右键复制或 Ctrl+A/Ctrl+C；
-- 如果自动化失败，可以改用手动粘贴智能总结结果。
+- 已登录企业微信，正在电脑前监督，目标窗口无遮挡，旧草稿已自行处理；
+- 本次采用 [平台和模式]，允许 [仅列本次涉及的窗口操作、截图、OCR、输入和剪贴板读写]；
+- 如需覆盖剪贴板或向大圆提交一次已确认的请求，请分别明确授权。草稿模式不提交；
+- 不向联系人或群聊发消息，不删除、编辑或转发消息。不点击动态推荐，不从推荐内容推断采集范围；
+- 不沿左侧菜单纵向扫描，不在未知区域右键复制或 Ctrl+A/Ctrl+C。窗口失焦或目标不明时停止，不自动重发；
+- 自动化失败时可手动提供结果。
 
-确认无误后我再执行。请明确回复"确认执行企微采集"。
+请确认本次允许执行的具体操作。
 ```
 
 ```

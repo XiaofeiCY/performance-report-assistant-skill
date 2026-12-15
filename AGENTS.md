@@ -9,7 +9,7 @@ Core skill: `performance-report-assistant/`
 Read in order:
 
 1. `AGENTS.md`
-2. `docs/status.md` top `Current Handoff Snapshot (2026-07-20)`
+2. `docs/status.md` (current snapshot)
 3. For WeCom collector work, `performance-report-assistant/references/wecom-smart-summary-collector.md`
 4. For report interview/generation behavior, `performance-report-assistant/SKILL.md`
 
@@ -36,24 +36,10 @@ create project documents for ordinary Q&A.
 
 ## Current State
 
-- No pending Claude task.
-- The interview, template/reference isolation, preview-first output lifecycle, Git evidence, WeCom diagnostics, and
-  validator-safety refactor was accepted on 2026-07-20.
-- Project reduction was completed on 2026-07-20. Completed task history and installed-only test artifacts were removed
-  after consolidation into `docs/status.md`.
-- Source-backed files are synchronized to `C:\Users\Lenovo\.claude\skills\performance-report-assistant`.
-- Do not run WeCom full-auto without fresh user supervision and explicit authorization.
-
-Retained accepted outputs:
-
-```text
-outputs/weekly_report_2026-06-29_2026-07-03.md
-outputs/weekly_git_stats_2026-06-29_2026-07-03.md
-outputs/wecom_summary_live_2026-06-29_2026-07-03.md
-outputs/wecom_summary_live_2026-06-29_2026-07-03.json
-```
-
-These outputs are historical deliverables, not automatic evidence for a new period.
+Use `docs/status.md` for the current checkout, installation differences, acceptance evidence and next step.
+Keep the four accepted historical deliverables under `outputs/`. Exclude them from new evidence by default.
+Never carry live-test authorization across windows. Confirm supervision and the specific scope of clipboard
+replacement and Assistant submission before a new test.
 
 ## Standing Report Rules
 
@@ -95,10 +81,5 @@ Operational requirements:
 - never delete failure diagnostics without separate authorization;
 - preserve lower combined action-bar search and exact final clipboard fingerprint verification.
 
-If copying becomes unstable, obtain the failed run's `--screenshot-dir` and inspect `trace.jsonl`, `ocr/`, and
-`regions/` before proposing a fix.
-
-## Next Step
-
-- New report: reconfirm report type, audience, exact period, template role, and evidence sources; preview before export.
-- WeCom maintenance: read the collector reference first and do not run live automation without fresh authorization.
+For copy failures inspect the failed run's `trace.jsonl` and `failure_summary.md`. Inspect legacy
+`ocr/` and `regions/` only when present. Assistant visual checks run in memory.

@@ -73,7 +73,7 @@ After report type, audience, period, and template role are known, present the co
 1. 直接粘贴工作事项、周报草稿或补充说明
 2. 当前周期的文档、会议纪要、需求/工单、PR 或截图
 3. Git 本地仓库或仓库 URL（需要时再确认分支和 author）
-4. 企业微信智能总结（仅在你选择后，按监督式采集流程执行）
+4. 企业微信智能总结（默认使用智能助理「大圆」，需逐次授权并监督）
 5. 其他你指定的材料
 6. 暂无更多素材，先基于现有内容起草
 ```
@@ -82,7 +82,7 @@ Do not present a repository as the only or default evidence source. Do not auto-
 
 **Git evidence**: see `references/intake-questions.md` for the branch/author confirmation workflow, and `references/git-evidence-rules.md` for collection rules (full-clone default, local fallback policy, pre-execution confirmation, expected metrics, evidence integrity). Run `scripts/collect_git_commits.py` without `--output` (stdout only) when no output location has been confirmed.
 
-**WeCom Intelligent Assistant (大圆)**: explicit opt-in only. Full automation requires the user-supervised authorization checklist from `references/wecom-smart-summary-collector.md`. Preferred preview flow: run full-auto without `--output` or `--output-json` so the verified result prints to stdout and temporary diagnostics are cleaned on success. Only pass `--output`/`--output-json` when the user explicitly requests a persistent WeCom result file.
+**WeCom Intelligent Assistant (大圆)**: explicit opt-in only. Full automation requires the user-supervised authorization checklist from `references/wecom-smart-summary-collector.md`. Show the script-generated prompt first with `--prompt-only`. Agree on the stage, clipboard use and submission scope. For a supervised preview, omit `--output` and `--output-json` to return the verified result on stdout. Only pass `--output`/`--output-json` when the user explicitly requests a persistent WeCom result file.
 
 **Multi-source orchestration**: track each source independently. One source failing must not block others. Present a source status summary before drafting.
 
@@ -138,7 +138,7 @@ Default weekly mode is `workweek` (Monday-Friday). Use `--week-mode natural` for
 
 ### collect_wecom_smart_summary.py
 
-Preferred preview flow (no persistent files; temp diagnostics auto-cleaned on success):
+Native Assistant preview after explicit authorization and prompt confirmation (temporary diagnostics cleaned on success):
 
 ```bash
 python -u scripts/collect_wecom_smart_summary.py --period "YYYY-MM-DD..YYYY-MM-DD"
@@ -150,7 +150,10 @@ With explicit output files (user explicitly requested persistent WeCom results):
 python -u scripts/collect_wecom_smart_summary.py --period "YYYY-MM-DD..YYYY-MM-DD" --output <absolute-path>.md --output-json <absolute-path>.json --screenshot-dir <absolute-run-dir>
 ```
 
-The default desktop route uses Intelligent Assistant (大圆) on macOS or Windows. Use `--entry-only` for a supervised entry test, `--probe-only` for read-only local diagnostics (requires `--screenshot-dir`), or `--prompt-only`, `--semi-manual`, and `--manual-input` for manual workflows. See `references/wecom-smart-summary-collector.md` for platform prerequisites, known client limitations, and the legacy Windows opt-in flag.
+The default desktop route uses Intelligent Assistant (大圆) on macOS or Windows. `--entry-only` verifies entry without creating a chat. `--probe-only` inspects controls and requires an absolute `--screenshot-dir`. Manual options include `--prompt-only`, `--semi-manual` and `--manual-input`.
+
+Windows visual-only verification stops before interaction by default. Only use `--windows-visual new`, `draft` or `collect` for the specific authorized stage. Live visual submission and retrieval remain unverified. Never resubmit automatically. The old Windows Smart Summary page requires `--legacy-smart-summary`. See `references/wecom-smart-summary-collector.md` for setup and limits.
+
 
 ### fill_excel_template.py
 

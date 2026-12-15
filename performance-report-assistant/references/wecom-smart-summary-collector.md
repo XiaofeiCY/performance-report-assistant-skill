@@ -1,20 +1,77 @@
 # WeCom Assistant and Smart Summary Collector
 
+## Windows visual interaction (explicit, supervised, partial live acceptance)
+
+The default collector still stops after visual-only entry. Use the separate
+`--windows-visual` path only with fresh authorization for the selected stage.
+The collector rechecks the exact window, foreground, occlusion, new-chat target,
+editor geometry, empty conversation and the contents inside the editor. Never combine this mode
+with explicit source selection, legacy mode or an entry/probe run.
+
+- `new` clicks New Chat once and verifies the empty page. It does not type or access the clipboard.
+  Dynamic suggestions and labels above the editor are ignored as source indicators.
+  No suggestion is clicked, selected or removed. All stages check the editor interior
+  for existing text or cards before starting a new conversation. Draft and collect
+  repeat this check before focusing the empty editor. A missing placeholder,
+  ambiguous border or unexpected content prevents input.
+- `draft` starts a **new** conversation, verifies the blinking caret, pastes the
+  marked prompt and checks the exact editor text. Selection and copy are limited to
+  that verified editor. It leaves the draft unsent. Non-text clipboard data blocks
+  the paste. The prior plain text is restored only if the clipboard is still owned.
+  On Windows, Unicode text may include the registered CanIncludeInClipboardHistory
+  DWORD. The visual draft path uses pywin32 to set zero for the temporary write
+  and restore the original history marker with the prior text. Other registered
+  formats, including HTML, still block the paste.
+- `collect` starts another new conversation. It never submits an existing draft.
+  It checks for an enabled arrow and attempts submission once. Only use
+  `--assistant-enter-sends` if the local binding has been independently confirmed.
+  The prompt requests a final standalone END-PRAS marker in addition to the normal
+  first-line PRAS marker. The final marker must be visible immediately above a
+  unique five-icon toolbar. The collector checks stability, clicks the overlapping
+  squares, verifies clipboard change, both markers and a nonempty body, then
+  removes the footer from output. The copied answer remains on the clipboard.
+- An uncertain result returns 75 and a marker. Preserve the conversation.
+  With fresh authorization, use `--windows-visual collect --resume-fingerprint <PRAS-ID>`
+  with the original period and original conversation in the foreground.
+  This path never creates, pastes or resubmits a request. The result view must
+  show the footer and toolbar. Scrolling requires a verified current header,
+  uses at most three downward steps and does not click the response body.
+
+On the tested Windows client, new chat and draft readback passed live.
+Submission and copying have only offline coverage. The latest live collection
+stopped during entry before submission. Do not retry without new authorization.
+Only supplied light-theme samples were used for offline replay. Changes in
+layout, context chips, caret behavior, OCR, toolbar or arrow appearance can stop
+verification. The collector cannot infer which messages WeCom will retrieve from
+recommendation labels. Never save captured pixels or OCR text.
+For offline validation use `_validate_visual_collection.py` and
+`_validate_visual_samples.py <blank-image> <completed-image>` in scripts.
+
 ## Current route: Intelligent Assistant (大圆)
+
+Windows entry verification and sidebar OCR use physical desktop coordinates. The requested rectangle must be covered by the current monitors, including when it crosses a seam. Pillow receives the absolute bounding box with `all_screens=True` and applies its own virtual-origin correction. Only the requested region goes to OCR. Gaps, monitor enumeration failure, unexpected dimensions and black frames stop verification. The trace distinguishes overlapping windows, unreadable bounds and the z-order scan limit without logging other window identities. Existing-window verification passed on the primary display on 2026-12-15. Shortcut entry also passed on a secondary display.
 
 `collect_wecom_smart_summary.py` now defaults to the Intelligent Assistant on macOS and Windows. The collector identifies a WeCom-owned window and checks the Assistant heading, New Chat action, and composer. It reuses a verified open Assistant window, otherwise it attempts the configured hotkey and then a uniquely matched sidebar entry. The foreground window is checked before input and copying.
 
 - Install the platform dependencies with `python -m pip install -r scripts/requirements-wecom.txt` using Python 3.11 or newer. macOS needs Accessibility permission for the process that runs Python. The screenshot/OCR sidebar fallback and visual verification of an unlabeled send button also need Screen Recording permission. Windows uses UI Automation and the separately installed Interception Python module and driver.
-- macOS defaults to double Option, verified manually on the target Mac. On Windows, the hotkey defaults to off. Use `--assistant-hotkey` only for a binding verified in the target client. `--assistant-hotkey off` forces the sidebar route when no Assistant window is already open.
+- When no Assistant window is already open, the collector tries the platform shortcut first: double Option on macOS or double Ctrl on Windows. It verifies the opened Assistant before continuing, or checks the sidebar if the shortcut does not open it. The trace records the chosen shortcut and whether it was attempted, verified, did not open the Assistant, or was disabled. For a different binding verified on the local Windows client, specify it with `--assistant-hotkey` (for example, `shift-alt-d`; the user's Windows client binds Alt+Shift+D, so runs on that machine use `--assistant-hotkey shift-alt-d`). Use `--assistant-hotkey off` to test the sidebar alone. The Windows default is covered by offline tests; its actual binding and response on the target client need live verification.
+- Verify WeCom ownership and an exact title (`智能助理`, `智能助理大圆`, `大圆`, or Windows `企业微信-智能助理`) or heading. Reject ambiguous identities before capture. Prefer native controls. Only an empty or unrelated static UIA tree allows OCR fallback. Interactive controls or partial native targets block it.
+- Check foreground, geometry and z-order before capture and after OCR. Overlap, unreadable bounds and traversal limits stop verification. Require a heading, unique New Chat target and a unique lower bordered editor with tool icons, send glyph and one placeholder row inside. Text alone cannot identify the editor. Require finite OCR confidence in [0,1] at least 0.75. Invalid scores cannot resolve ambiguity.
+- Keep only redacted control counts, bounded role/geometry/enabled samples, anchor counts and decision reasons. Replay a blank-page image in memory with `_validate_attachment_visual.py`. A visual-only entry grants no interaction by default.
 - When a shortcut and the current sidebar controls do not locate the Assistant, the collector tries to enlarge the main window once, reads its updated geometry, and checks the sidebar controls before OCR. Windows uses the native maximize action. macOS uses the current display's usable area in the existing desktop space. A recognized Assistant popup can receive its own enlargement attempt if the controls are incomplete. Each subsequent click is based on freshly verified control bounds.
 - The Collector starts a new session and checks the prompt marker inside the composer before submitting. It only accepts copied content from the current response, with the exact run marker on the first line. `--assistant-enter-sends` is available for a locally verified Enter-to-send configuration when the text label on the Send control is unavailable.
 - The date range is supplied in the prompt. Where specific sources are needed, repeat `--assistant-context "<visible source label>"` to require those labels above the composer. This verifies currently selected sources; the current implementation does not operate an unverified source picker. The exact set of messages retrieved by WeCom is not observable from the clipboard marker, so review the returned content before using it as report evidence.
-- `--probe-only` requires an explicit absolute `--screenshot-dir` and inspects local window/control structure without activating a window or sending inputs. `--entry-only` opens and validates the Assistant and exits before entering a prompt. Both retain the per-run diagnostics.
-- Full collection prints the result to stdout by default. Explicit result paths must be absolute. Every live run requires fresh user authorization and active supervision; the state machine runs without interactive questions. Safe failure writes a bounded diagnostic run with the failed stage. macOS shortcut entry, narrow-window enlargement, sidebar entry, separate-window handoff, and uninterrupted full runs with synthetic and real monthly content passed live acceptance. Explicit conversation selection has pending live acceptance. Windows live acceptance is deferred until a test environment is available.
+- `--probe-only` requires an explicit absolute `--screenshot-dir` and inspects local window/control structure without activating a window or sending inputs; it records desensitized control diagnostics (totals, per-role counts, and a bounded deduplicated role/bounds/enabled sample) with its listing scope noted — names, text, and values are never written. `--entry-only` opens and validates the Assistant and exits before entering a prompt. Both retain the per-run diagnostics.
+- Full collection prints the result to stdout by default. Explicit result paths must be absolute. Every live run requires fresh user authorization and active supervision; the state machine runs without interactive questions. Safe failure writes a bounded diagnostic run with the failed stage. macOS shortcut entry, narrow-window enlargement, sidebar entry, separate-window handoff, and uninterrupted full runs with synthetic and real monthly content passed live acceptance. Explicit conversation selection has partial live acceptance. Windows live coverage is listed above.
 - Long requests use the same submitted prompt and marker. The local collector polls without calling a model, records the three-minute checkpoint in its run trace, and waits within the total runtime limit (30 minutes by default). It waits for a stable response with no execution signal, then scrolls only the verified answer's result area and checks the clipboard marker. Set `--global-budget-seconds` to the duration authorized for the run. `--max-wait-seconds` can impose an earlier generation deadline.
 - Exit code `75` indicates a submitted request with a pending result. The trace records the PRAS marker. To retrieve it in a separately authorized run, keep the original conversation open and use `--resume-fingerprint <PRAS-ID>` with the original `--period`. This mode checks that conversation for the original prompt and continues waiting/copying without opening a new conversation or sending another prompt.
 
-Example commands, subject to the authorization rules above:
+Before any live run, confirm the signed-in client, active supervision, target and scope,
+capture/OCR permissions, clipboard access and any replacement, and any single Assistant
+submission. Never send, delete, edit, or forward chat messages. Never retry automatically.
+Use `--prompt-only` to review the prompt before collection. Keep failed diagnostics.
+
+Native examples after authorization (add the verified local shortcut override when needed):
 
 ```text
 python -u scripts/collect_wecom_smart_summary.py --entry-only
@@ -27,9 +84,9 @@ The remaining sections document the retained legacy implementation. Use `--legac
 
 This collector is a user-supervised desktop automation path. Do not describe it as unattended, generally stable across environments, cross-platform, or compatible with all WeCom UI variants.
 
-## Operational Baseline
+## Legacy operational baseline
 
-The collector has completed supervised end-to-end validation, but every future live run still requires fresh user
+The legacy route previously passed supervised end-to-end validation, but every future live run still requires fresh user
 authorization and active supervision. Preserve these implemented safeguards:
 
 - temporarily request system/display awake during supervised automation and release it on exit;
@@ -52,7 +109,7 @@ Primary path:
 
 Diagnostic / fallback:
 
-- `--entry-only`: supervised acceptance of navigation only. Finds and maximizes WeCom, invokes the same entry localization/click/content-page verification as full-auto, then exits. Never pastes a prompt, starts generation, copies results, or deletes diagnostics. Diagnostics are retained in a fresh temporary run directory, or a fresh child of explicit `--screenshot-dir`. Start from an ordinary WeCom page to validate actual entry navigation. Example: `python -u scripts/collect_wecom_smart_summary.py --entry-only`.
+- `--entry-only`: supervised acceptance of navigation only. Finds and maximizes WeCom, invokes the same entry localization/click/content-page verification as full-auto, then exits. Never pastes a prompt, starts generation, copies results, or deletes diagnostics. Diagnostics are retained in a fresh temporary run directory, or a fresh child of explicit `--screenshot-dir`. Start from an ordinary WeCom page to validate actual entry navigation. Example: `python -u scripts/collect_wecom_smart_summary.py --legacy-smart-summary --entry-only`.
 
 - `--probe-only`: read-only diagnostic. It may find, foreground, and normalize the WeCom window, then capture screenshots, OCR regions, classify page state, and write trace output. It must not click business controls, paste, or copy. Requires explicit `--screenshot-dir`.
 - `--prompt-only`: generate prompt and exit. File-free.
@@ -66,7 +123,7 @@ Manual, prompt-only, and semi-manual modes are fallback/debug paths, not the rec
 The preferred flow for collecting WeCom Smart Summary as evidence within a report session does not create persistent Markdown/JSON files:
 
 ```bash
-python -u scripts/collect_wecom_smart_summary.py --period "YYYY-MM-DD..YYYY-MM-DD"
+python -u scripts/collect_wecom_smart_summary.py --legacy-smart-summary --period "YYYY-MM-DD..YYYY-MM-DD"
 ```
 
 This invocation:
@@ -80,7 +137,7 @@ This invocation:
 To save persistent Markdown/JSON result files, pass explicit `--output` and `--output-json` with absolute paths:
 
 ```bash
-python -u scripts/collect_wecom_smart_summary.py --period "YYYY-MM-DD..YYYY-MM-DD" \
+python -u scripts/collect_wecom_smart_summary.py --legacy-smart-summary --period "YYYY-MM-DD..YYYY-MM-DD" \
   --output E:\confirmed-output\wecom.md \
   --output-json E:\confirmed-output\wecom.json \
   --screenshot-dir E:\confirmed-output\wecom_runs\<run-id>
@@ -89,7 +146,7 @@ python -u scripts/collect_wecom_smart_summary.py --period "YYYY-MM-DD..YYYY-MM-D
 To retain diagnostics on success, pass `--diagnostics-policy keep` with an explicit `--screenshot-dir`:
 
 ```bash
-python -u scripts/collect_wecom_smart_summary.py --period "YYYY-MM-DD..YYYY-MM-DD" \
+python -u scripts/collect_wecom_smart_summary.py --legacy-smart-summary --period "YYYY-MM-DD..YYYY-MM-DD" \
   --screenshot-dir E:\confirmed-output\wecom_runs\<run-id> \
   --diagnostics-policy keep
 ```
