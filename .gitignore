@@ -36,3 +36,7 @@ Thumbs.db
 ~$*.docx
 ~$*.xlsx
 ~$*.pptx
+
+# Local calibration crops, never runtime templates
+/performance-report-assistant/assets/wecom/main_body_bottom_200px.png
+/performance-report-assistant/assets/wecom/summary_sidebar_header_v4_crop.png
