@@ -1135,17 +1135,31 @@ class WindowsDesktop(Desktop):
                 self.input.press("d")
         return True
 
-    def click(self, window: Window, control: Control) -> None:
+    def move_verified(self, window: Window, box: tuple[int, int, int, int]) -> None:
         self.require_foreground(window)
-        left, top, right, bottom = control.box
+        if not inside(box, window.box):
+            raise AssistantError("操作目标超出大圆窗口")
+        left, top, right, bottom = box
         x, y = (left + right) // 2, (top + bottom) // 2
         hit = self.user.WindowFromPoint(wintypes.POINT(x, y))
         if self.user.GetAncestor(hit, 2) != window.native:
             raise AssistantError("目标坐标处显示的是其他窗口")
-        self.input.move_to(x, y)
+        # Win32 uses the same signed desktop coordinates as WindowFromPoint.
+        if not self.user.SetCursorPos(x, y):
+            raise AssistantError("无法将鼠标移至已验证目标")
+        self.verify_pointer(window, box)
+
+    def verify_pointer(self, window: Window, box: tuple[int, int, int, int]) -> None:
         self.require_foreground(window)
-        if self.user.GetAncestor(self.user.WindowFromPoint(wintypes.POINT(x, y)), 2) != window.native:
+        pos = wintypes.POINT()
+        if not self.user.GetCursorPos(ctypes.byref(pos)) or not (
+                box[0] <= pos.x < box[2] and box[1] <= pos.y < box[3]):
+            raise AssistantError("实际鼠标落点偏离目标，已取消点击")
+        if self.user.GetAncestor(self.user.WindowFromPoint(pos), 2) != window.native:
             raise AssistantError("点击前目标坐标被其他窗口遮挡")
+
+    def click(self, window: Window, control: Control) -> None:
+        self.move_verified(window, control.box)
         self.input.click(button="left")
 
     def focus(self, window: Window, editor: Control) -> None:
@@ -1157,18 +1171,62 @@ class WindowsDesktop(Desktop):
         if focused is None or self.box(focused) != editor.box:
             raise AssistantError("焦点未落在已验证的助理输入区")
 
-    def clipboard_has_only_plain_text(self) -> bool:
+    def clipboard_has_only_plain_text(self, *, allow_history=False) -> bool:
+        history = self.user.RegisterClipboardFormatW("CanIncludeInClipboardHistory") if allow_history else 0
+        if allow_history:
+            self._history_format = None
         if not self.user.OpenClipboard(None):
             raise AssistantError("剪贴板暂不可读")
         try:
-            fmt = self.user.EnumClipboardFormats(0)
-            while fmt:
-                if fmt not in {1, 7, 13, 16}:  # ANSI, OEM, Unicode, locale
-                    return False
+            fmt = 0
+            has_unicode = False
+            while True:
+                ctypes.set_last_error(0)
                 fmt = self.user.EnumClipboardFormats(fmt)
+                if not fmt:
+                    if ctypes.get_last_error():
+                        raise AssistantError("剪贴板格式枚举失败")
+                    break
+                if fmt == history:
+                    self._history_format = history
+                elif fmt not in {1, 7, 13, 16}:  # ANSI, OEM, Unicode, locale
+                    return False
+                has_unicode |= fmt == 13
+            if allow_history and self._history_format:
+                if not has_unicode:
+                    return False
+                import win32clipboard
+                data = win32clipboard.GetClipboardData(history)
+                if not isinstance(data, bytes) or len(data) < 4 or int.from_bytes(data[:4], "little") not in (0, 1):
+                    return False
+                self._history_value = data[:4]
             return True
         finally:
             self.user.CloseClipboard()
+
+    def write_draft_clipboard(self, value: str, expected_stamp: int, *, restore=False):
+        if not self._history_format:
+            if self.clipboard_stamp() != expected_stamp:
+                raise AssistantError("剪贴板已变化，未覆盖")
+            self.clip.copy(value)
+            return
+        import win32clipboard as cb
+        import win32gui
+        # Use a message-only owner. Set the history policy in the same lock
+        # as the text, before publishing the clipboard to other processes.
+        owner = win32gui.CreateWindow("STATIC", "", 0, 0, 0, 0, 0, -3, 0, 0, None)
+        try:
+            cb.OpenClipboard(owner)
+            try:
+                if self.clipboard_stamp() != expected_stamp:
+                    raise AssistantError("剪贴板已变化，未覆盖")
+                cb.EmptyClipboard()
+                cb.SetClipboardData(self._history_format, self._history_value if restore else bytes(4))
+                cb.SetClipboardText(value, 13)
+            finally:
+                cb.CloseClipboard()
+        finally:
+            win32gui.DestroyWindow(owner)
 
     def paste(self, window: Window, editor: Control, value: str) -> None:
         self.require_editor_focus(window, editor)

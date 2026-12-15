@@ -3853,7 +3853,19 @@ def run_assistant_mode(args: argparse.Namespace) -> int:
 
         _print_countdown(3)
         try:
-            if args.resume_fingerprint:
+            if getattr(args, "windows_visual", None):
+                from wecom_visual_collection import VisualCollection, end_marker
+                fingerprint = args.resume_fingerprint or generate_fingerprint()
+                prompt = ""
+                if not args.resume_fingerprint and args.windows_visual != "new":
+                    prompt = (make_fingerprint_instruction(fingerprint) +
+                              f"\n请在回答最后另起一行，仅写结束标识 {end_marker(fingerprint)}，不要加格式。\n" +
+                              load_prompt(args))
+                result = VisualCollection(run).execute(args.windows_visual, prompt, fingerprint)
+                if result is None:
+                    print(f"企微：{run.stage}已验证，未提交。诊断保留在 {run_dir}", flush=True)
+                    return 0
+            elif args.resume_fingerprint:
                 fingerprint = args.resume_fingerprint
                 result = run.resume(fingerprint)
             else:
@@ -3925,6 +3937,9 @@ def main() -> int:
                         help="Assistant shortcut. Default: double-option on macOS, double-ctrl on Windows. Use off for sidebar-only.")
     parser.add_argument("--assistant-enter-sends", action="store_true",
                         help="Allow Enter in the verified composer when this client has been verified to send with Enter.")
+    parser.add_argument("--windows-visual", choices=["new", "draft", "collect"],
+                        help="Supervised Windows Assistant only: verify new chat, leave an unsent draft, "
+                             "or submit once and verify the copied answer. Requires separate authorization.")
     parser.add_argument("--assistant-context", action="append", default=[], metavar="LABEL",
                         help="Require this exact source label above the composer. Repeat for multiple labels.")
     parser.add_argument("--resume-fingerprint", metavar="PRAS-ID",
@@ -3948,6 +3963,16 @@ def main() -> int:
     parser.add_argument("--global-budget-seconds", type=int,
                         help="Total runtime limit (default 1800 for Assistant, 300 for legacy).")
     args = parser.parse_args()
+    if args.windows_visual:
+        if sys.platform != "win32" or any((args.entry_only, args.probe_only, args.legacy_smart_summary,
+                args.manual_input, args.semi_manual, args.prompt_only, args.from_clipboard,
+                args.assistant_context)):
+            parser.error("--windows-visual requires Windows Assistant without other modes or source selection")
+        if args.windows_visual != "collect" and any((args.output, args.output_json, args.resume_fingerprint,
+                                                      args.assistant_enter_sends)):
+            parser.error("new/draft cannot submit, resume or export")
+        if args.windows_visual != "new" and not (args.period or args.prompt_file or args.resume_fingerprint):
+            parser.error("specify --period or --prompt-file for a visual draft or collection")
     if args.global_budget_seconds is None:
         args.global_budget_seconds = (
             GLOBAL_BUDGET_SECONDS_DEFAULT if args.legacy_smart_summary else ASSISTANT_BUDGET_SECONDS_DEFAULT
