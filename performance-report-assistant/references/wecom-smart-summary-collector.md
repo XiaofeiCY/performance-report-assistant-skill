@@ -1,12 +1,25 @@
 # WeCom Assistant and Smart Summary Collector
 
-## Windows visual interaction (explicit, supervised, partial live acceptance)
+## Windows visual interaction (explicit and supervised)
 
 The default collector still stops after visual-only entry. Use the separate
 `--windows-visual` path only with fresh authorization for the selected stage.
 The collector rechecks the exact window, foreground, occlusion, new-chat target,
 editor geometry, empty conversation and the contents inside the editor. Never combine this mode
 with explicit source selection, legacy mode or an entry/probe run.
+
+For a known static-UIA client, start with the preview below. Use the actual
+interview period in both commands. If using a custom UTF-8 prompt file, add
+the same `--prompt-file` to both. Show the complete preview and explain that
+the run generates new markers. Confirm supervision, the signed-in client,
+window access, screenshots/OCR, clipboard replacement and a single submission.
+The second command is the normal collection path. The shortcut override here
+is specific to the tested client (Alt+Shift+D).
+
+```powershell
+python -B -X utf8 scripts/collect_wecom_smart_summary.py --windows-visual collect --period "YYYY-MM-DD..YYYY-MM-DD" --prompt-only
+python -u -B -X utf8 scripts/collect_wecom_smart_summary.py --windows-visual collect --assistant-hotkey shift-alt-d --period "YYYY-MM-DD..YYYY-MM-DD"
+```
 
 - `new` clicks New Chat once and verifies the empty page. It does not type or access the clipboard.
   Dynamic suggestions and labels above the editor are ignored as source indicators.
@@ -32,14 +45,47 @@ with explicit source selection, legacy mode or an entry/probe run.
   removes the footer from output. The copied answer remains on the clipboard.
 - An uncertain result returns 75 and a marker. Preserve the conversation.
   With fresh authorization, use `--windows-visual collect --resume-fingerprint <PRAS-ID>`
-  with the original period and original conversation in the foreground.
+  with the original period and original conversation in the foreground. Omit
+  `--prompt-file`. If the user specifically authorizes bringing the one existing
+  Assistant to the foreground, add `--resume-activate`. It fails on zero or
+  multiple candidates and cannot open a new Assistant.
   This path never creates, pastes or resubmits a request. The result view must
-  show the footer and toolbar. Scrolling requires a verified current header,
-  uses at most three downward steps and does not click the response body.
+  show the footer and toolbar, or the exact current header with text below.
+  To scroll, the collector parks the pointer over that header without clicking
+  and verifies the foreground, pointer and held keys before each wheel notch.
+  Further movement requires overlapping pixels that prove the same content
+  shifted upward. A toolbar, lost continuity or no movement ends a pass.
+  The limit is three header-verified passes and 96 downward notches total
+  per run. A fresh page check and exact footer are mandatory before copying.
 
-On the tested Windows client, new chat and draft readback passed live.
-Submission and copying have only offline coverage. The latest live collection
-stopped during entry before submission. Do not retry without new authorization.
+The visual path loads OCR before its eight-second countdown. If the initial
+foreground switch is denied, it waits up to 15 seconds for the selected window.
+Loss of focus after acquisition stops the run. A single weak exact New Chat
+label can be rechecked on a contrast-adjusted crop of that same frame. One
+wider margin is allowed only if the first crop still reads exactly that
+one name with a valid but low score. The confidence floor remains 0.75.
+When placeholder boxes differ by at most three pixels but overlap poorly,
+the writing area must be identical apart from a verified blinking caret.
+The editor border must stay fixed. Dense text is allowed only in an already
+verified editor after pasting. The full draft must match exactly.
+
+After clicking Send or Copy, the pointer moves to the verified bottom edge
+of the same window without clicking. During passive response polling a covered
+frame is discarded. A visible overlap pauses checking for up to six seconds
+with no capture or input. Once clear, stability and target verification start
+again. The copy glyph may be grey or blue. Its shape, neighbouring controls,
+unique footer and final clipboard checks are still required.
+
+On 2026-12-16 the Codex installation on one Windows client passed a live
+weekly collection in one process, from a new conversation and exact draft
+verification through one submission, a long wait, one scroll pass, copy and
+exact marker verification. This run used `--assistant-hotkey shift-alt-d`
+and `--stable-seconds 5`. The reporting assistant used stdout for an in-chat
+preview. The collector itself returns evidence, not the report. Recovery
+of a different real response without another submission also passed.
+These checks establish successful retrieval on that client. They cannot
+establish complete chat coverage or individual ownership of team work.
+Do not retry without new authorization.
 Only supplied light-theme samples were used for offline replay. Changes in
 layout, context chips, caret behavior, OCR, toolbar or arrow appearance can stop
 verification. The collector cannot infer which messages WeCom will retrieve from

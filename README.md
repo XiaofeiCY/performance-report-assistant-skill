@@ -187,7 +187,7 @@ performance-report-assistant-skill, performance report assistant skill, performa
 
 ## Limitations
 
-- WeCom desktop collection defaults to Intelligent Assistant (大圆) on macOS and Windows. Each live run requires explicit authorization and active supervision. On Windows with limited UI Automation support, visual entry, new chat and draft readback passed on one client. Visual submission and result retrieval still need live validation. Use manual input when verification fails. [Setup and capabilities](performance-report-assistant/references/wecom-smart-summary-collector.md)
+- WeCom desktop collection defaults to Intelligent Assistant (大圆) on macOS and Windows. Each live run requires explicit authorization and active supervision. Windows clients with static UI Automation controls can use `--windows-visual collect`. On 2026-12-16 the installed skill on one Windows client collected a real weekly response in one uninterrupted run. The assistant then drafted an in-chat preview. Recovery by marker was verified separately. On exit 75 preserve the conversation and never resubmit automatically. [Setup and capabilities](performance-report-assistant/references/wecom-smart-summary-collector.md)
 - Complex Excel templates may still require human confirmation for cell mapping.
 - Excel filling supports `.xlsx`, `.xlsm` (macro-preserving), `.xltx`/`.xltm` (template to workbook). `.xls` is not supported and requires prior conversion.
 - The skill currently focuses on guided workflow and template-safe filling. More advanced automatic template scanning can be added later.

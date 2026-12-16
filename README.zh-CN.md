@@ -172,7 +172,7 @@ performance-report-assistant-skill、performance report assistant skill、perfor
 
 ## 当前限制
 
-- 企微桌面采集默认使用智能助理「大圆」，支持 macOS 和 Windows。每次真机运行都需用户明确授权并在场监督。本机 Windows 视觉入口、新建会话和草稿回读已通过，提交及结果复制尚待真机验证。验证失败可手动提供结果。[依赖、模式及验收状态](performance-report-assistant/references/wecom-smart-summary-collector.md)
+- 企微桌面采集默认使用智能助理「大圆」，支持 macOS 和 Windows。每次真机运行都需用户明确授权并在场监督。Windows 静态控件客户端使用 `--windows-visual collect`。2026 年 12 月 16 日在一台 Windows 电脑上，安装版已从新建会话到取回真实周报素材一次连续运行成功，随后由助手在对话内生成预览。已另行验证原会话续取。退出码 75 时保留原会话，切勿重发。[依赖、模式及验收状态](performance-report-assistant/references/wecom-smart-summary-collector.md)
 - 复杂 Excel 模板仍然需要人工确认单元格映射。
 - Excel 填充支持 `.xlsx`、`.xlsm`（保留宏）、`.xltx`/`.xltm`（模板转工作簿），不支持 `.xls`（需先在 Excel 中另存）。
 - 当前版本重点是采访式流程和安全填写模板；更高级的自动模板扫描能力可以后续扩展。

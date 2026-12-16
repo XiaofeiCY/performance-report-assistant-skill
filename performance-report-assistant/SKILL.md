@@ -152,7 +152,14 @@ python -u scripts/collect_wecom_smart_summary.py --period "YYYY-MM-DD..YYYY-MM-D
 
 The default desktop route uses Intelligent Assistant (大圆) on macOS or Windows. `--entry-only` verifies entry without creating a chat. `--probe-only` inspects controls and requires an absolute `--screenshot-dir`. Manual options include `--prompt-only`, `--semi-manual` and `--manual-input`.
 
-Windows visual-only verification stops before interaction by default. Only use `--windows-visual new`, `draft` or `collect` for the specific authorized stage. Live visual submission and retrieval remain unverified. Never resubmit automatically. The old Windows Smart Summary page requires `--legacy-smart-summary`. See `references/wecom-smart-summary-collector.md` for setup and limits.
+On a Windows client known to expose only static UIA controls, use the explicit visual collection path below after opt-in. The ordinary route stops at visual verification. Preview and execution must use the same period, prompt file (if any) and mode. Only the run markers change. Show the preview and obtain the required supervision and clipboard/submission authorization before the second command.
+
+```powershell
+python -B -X utf8 scripts/collect_wecom_smart_summary.py --windows-visual collect --period "YYYY-MM-DD..YYYY-MM-DD" --prompt-only
+python -u -B -X utf8 scripts/collect_wecom_smart_summary.py --windows-visual collect --period "YYYY-MM-DD..YYYY-MM-DD"
+```
+
+Use `--assistant-hotkey shift-alt-d` on the tested client with Alt+Shift+D. `new` and `draft` are separate checks. Going straight to an authorized `collect` avoids leaving an unsent draft. On exit 75 preserve the original conversation and marker. With fresh authorization, use the same period and mode with `--resume-fingerprint <PRAS-ID>`, omitting any prompt file. Only add `--resume-activate` when foregrounding the existing Assistant was authorized. Never resubmit automatically. Review the verified body with the user before drafting. Exclude diagnostics and markers from report text. The old Windows Smart Summary page requires `--legacy-smart-summary`. See `references/wecom-smart-summary-collector.md` for setup and live coverage.
 
 
 ### fill_excel_template.py

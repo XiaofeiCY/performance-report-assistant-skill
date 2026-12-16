@@ -96,8 +96,9 @@ Do not present a repository as the only or default evidence source. Do not auto-
 仅在用户明确要求采集企微智能总结时使用。不要自动触发。
 
 - 可选择仅生成提示词（`--prompt-only`）、半自动（`--semi-manual`）、手动提供结果（`--manual-input`）或监督式桌面采集。
-- 大圆 `--probe-only` 只读检查控件，需要绝对路径 `--screenshot-dir`。`--entry-only` 验证入口。Windows 视觉交互分为 new、draft、collect，完整链路待真机验证。旧版智能总结仅通过 `--legacy-smart-summary` 启用。
-- 默认采集提示词来自 `scripts/collect_wecom_smart_summary.py` 的 `DEFAULT_PROMPT_BODY` 常量。展示给用户确认时，运行 `--prompt-only --period "<period>"` 获取脚本生成的规范提示词，不要自行编写或改写。
+- 大圆 `--probe-only` 只读检查控件，需要绝对路径 `--screenshot-dir`。`--entry-only` 验证入口。已知仅有静态 UIA 信息的 Windows 客户端，按用户授权直接选 `--windows-visual collect` 采集。`new` 和 `draft` 是独立验收模式，无需逐一运行。旧版智能总结仅通过 `--legacy-smart-summary` 启用。
+- 默认采集提示词来自 `scripts/collect_wecom_smart_summary.py` 的 `DEFAULT_PROMPT_BODY` 常量。用 `--prompt-only --period "<period>"` 获取脚本生成的规范提示词。Windows 视觉路径预览与执行均传同一 `--windows-visual draft|collect` 和相同正文参数，运行时只更新首尾标识。展示给用户确认，不要自行改写。
+- 遇到退出码 75，保留原会话与标识，另行授权后用原周期和 `--resume-fingerprint` 续取，不能再提交。默认需原会话位于前台。需要程序主动置前时，须另获授权并添加 `--resume-activate`（仅 Windows 视觉续取）。
 - 企微采集结果标记为 `needs_user_confirmation`，生成报告前提醒用户确认。
 - 完整自动化前提清单、安全边界、诊断生命周期详见 `references/wecom-smart-summary-collector.md`。
 
@@ -193,7 +194,7 @@ Use these when the conversation is about to go wrong.
 ```
 你提到要采集企微智能总结。根据已确认的报告周期 [YYYY-MM-DD 到 YYYY-MM-DD]，默认提示词来自脚本：
 
-[运行 `python scripts/collect_wecom_smart_summary.py --prompt-only --period "YYYY-MM-DD..YYYY-MM-DD"`，将其输出的完整内容展示给用户。不要自行编写"默认提示词"或改写脚本输出。]
+[运行 `python scripts/collect_wecom_smart_summary.py --prompt-only --period "YYYY-MM-DD..YYYY-MM-DD"`，Windows 视觉采集追加 `--windows-visual collect`。展示脚本生成的完整提示词。]
 
 你可以直接确认脚本输出的提示词、提出修改意见，或通过 `--prompt-file` 提供自定义提示词文件。
 ```
