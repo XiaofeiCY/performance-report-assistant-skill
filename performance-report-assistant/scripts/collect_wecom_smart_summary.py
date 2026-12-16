@@ -3626,14 +3626,34 @@ def format_period_for_prompt(period: str) -> str:
 
 def load_prompt(args: argparse.Namespace) -> str:
     if args.prompt_file:
-        return Path(args.prompt_file).read_text(encoding="utf-8").strip()
+        return Path(args.prompt_file).read_text(encoding="utf-8-sig").strip()
     period = format_period_for_prompt(args.period)
     if period:
         return f"总结 {period} 期间{DEFAULT_PROMPT_BODY}"
     return f"总结目标周期内{DEFAULT_PROMPT_BODY}"
 
 
+def visual_prompt(args: argparse.Namespace, fingerprint: str) -> str:
+    from wecom_assistant import end_marker
+
+    body = load_prompt(args)
+    if not body or "\x00" in body:
+        raise ValueError("提示词正文为空或包含无效字符")
+    return (make_fingerprint_instruction(fingerprint) +
+            f"\n请在回答最后另起一行，仅写结束标识 {end_marker(fingerprint)}，不要加格式。\n" +
+            body)
+
+
 def run_prompt_only(args: argparse.Namespace) -> int:
+    if args.windows_visual:
+        try:
+            preview = visual_prompt(args, generate_fingerprint())
+        except (OSError, ValueError) as exc:
+            print(f"提示词预览失败（{type(exc).__name__}），请检查 UTF-8 提示词文件和正文。")
+            return 1
+        print("大圆提示词预览（未访问桌面，正式运行时将换用新的首尾标识）")
+        print(preview)
+        return 0
     prompt = load_prompt(args)
     fingerprint = generate_fingerprint()
     fp_instruction = make_fingerprint_instruction(fingerprint)
@@ -3815,6 +3835,25 @@ def write_json(
 # ---------------------------------------------------------------------------
 
 
+def _assistant_failure(run_dir: Path, stage: str, reason: str, pending_marker: str = "") -> None:
+    """Assistant checks run in memory. Never direct users to nonexistent image files."""
+    if pending_marker:
+        recovery = (f"保留原会话和标识 `{pending_marker}`，不要重新提交。用户另行授权后，"
+                    "使用原周期和 `--resume-fingerprint` 续取。Windows 视觉采集保留 `--windows-visual collect`。")
+    elif stage == "output":
+        recovery = "回答已核验，检查输出路径及权限。不要重新提交。"
+    else:
+        recovery = "核对原窗口和草稿状态。不要自动重试，下一次操作需要重新授权。"
+    try:
+        (run_dir / "failure_summary.md").write_text(
+            f"# 企微大圆采集记录\n\n- 阶段为 {stage}\n- 停止原因是{reason}\n"
+            f"- {recovery}\n\n检查本目录的 `trace.jsonl`。视觉识别在内存中完成，不保存截图或 OCR 原文。\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        print("企微：无法写入失败摘要，请保留终端提示。", flush=True)
+
+
 def run_assistant_mode(args: argparse.Namespace) -> int:
     from wecom_assistant import (
         AssistantError, AssistantPending, AssistantRun, control_diagnostics, make_desktop,
@@ -3834,8 +3873,17 @@ def run_assistant_mode(args: argparse.Namespace) -> int:
     stage = "preflight"
     fingerprint = args.resume_fingerprint or ""
     try:
+        if args.windows_visual:
+            fingerprint = fingerprint or generate_fingerprint()
+            prompt = ""
+            if not args.resume_fingerprint and args.windows_visual != "new":
+                prompt = visual_prompt(args, fingerprint)
         desktop = make_desktop(args)
         run = AssistantRun(desktop, trace, args)
+        if sys.platform == "win32":
+            desktop.activation_deadline = run.deadline
+        if args.windows_visual:
+            desktop.prepare_visual()
         if args.probe_only:
             for window in desktop.windows():
                 controls = desktop.controls(window)
@@ -3851,16 +3899,11 @@ def run_assistant_mode(args: argparse.Namespace) -> int:
             print(f"企微：已完成只读窗口探针。诊断保留在 {run_dir}", flush=True)
             return 0
 
-        _print_countdown(3)
+        _print_countdown(8 if args.windows_visual else 3)
+        run.check_budget()
         try:
-            if getattr(args, "windows_visual", None):
-                from wecom_visual_collection import VisualCollection, end_marker
-                fingerprint = args.resume_fingerprint or generate_fingerprint()
-                prompt = ""
-                if not args.resume_fingerprint and args.windows_visual != "new":
-                    prompt = (make_fingerprint_instruction(fingerprint) +
-                              f"\n请在回答最后另起一行，仅写结束标识 {end_marker(fingerprint)}，不要加格式。\n" +
-                              load_prompt(args))
+            if args.windows_visual:
+                from wecom_visual_collection import VisualCollection
                 result = VisualCollection(run).execute(args.windows_visual, prompt, fingerprint)
                 if result is None:
                     print(f"企微：{run.stage}已验证，未提交。诊断保留在 {run_dir}", flush=True)
@@ -3892,16 +3935,19 @@ def run_assistant_mode(args: argparse.Namespace) -> int:
             print(f"JSON saved: {args.output_json}", flush=True)
     except AssistantPending as exc:
         trace.log(stage=stage, status="pending", fingerprint=fingerprint, reason=str(exc))
+        _assistant_failure(run_dir, stage, str(exc), fingerprint)
         print(f"企微待取回：{exc}。诊断保留在 {run_dir}", flush=True)
         return 75
     except (AssistantError, OSError, ImportError, KeyboardInterrupt) as exc:
-        reason = "用户中止" if isinstance(exc, KeyboardInterrupt) else str(exc)
+        reason = str(exc) if isinstance(exc, AssistantError) else type(exc).__name__
+        if isinstance(exc, KeyboardInterrupt):
+            reason = "用户中止"
         trace.log(stage=stage, status="failed", reason=reason)
-        _write_failure_summary(reason, stage, str(run_dir))
+        _assistant_failure(run_dir, stage, reason, args.resume_fingerprint or "")
         print(f"企微采集停止（{stage}）：{reason}。诊断保留在 {run_dir}", flush=True)
         return 130 if isinstance(exc, KeyboardInterrupt) else 1
     except Exception as exc:
-        _write_unhandled_failure_summary(str(run_dir), type(exc), exc)
+        _assistant_failure(run_dir, stage, type(exc).__name__, args.resume_fingerprint or "")
         trace.log(stage=stage, status="failed", error_type=type(exc).__name__)
         print(f"企微采集停止（{stage}，{type(exc).__name__}）。诊断保留在 {run_dir}", flush=True)
         return 1
@@ -3944,6 +3990,8 @@ def main() -> int:
                         help="Require this exact source label above the composer. Repeat for multiple labels.")
     parser.add_argument("--resume-fingerprint", metavar="PRAS-ID",
                         help="Recover the matching response from the already opened Assistant conversation without resubmitting.")
+    parser.add_argument("--resume-activate", action="store_true",
+                        help="With separate authorization, foreground the one already open Windows Assistant for recovery.")
     parser.add_argument("--legacy-smart-summary", action="store_true",
                         help="Opt in to the former Windows Smart Summary collector for clients that still provide it.")
     parser.add_argument("--from-clipboard", action="store_true", help="With --manual-input: read text from clipboard.")
@@ -3963,11 +4011,16 @@ def main() -> int:
     parser.add_argument("--global-budget-seconds", type=int,
                         help="Total runtime limit (default 1800 for Assistant, 300 for legacy).")
     args = parser.parse_args()
+    if args.resume_activate and not (args.resume_fingerprint and args.windows_visual == "collect"):
+        parser.error("--resume-activate requires --windows-visual collect and --resume-fingerprint")
     if args.windows_visual:
-        if sys.platform != "win32" or any((args.entry_only, args.probe_only, args.legacy_smart_summary,
-                args.manual_input, args.semi_manual, args.prompt_only, args.from_clipboard,
+        if (sys.platform != "win32" and not args.prompt_only) or any((
+                args.entry_only, args.probe_only, args.legacy_smart_summary,
+                args.manual_input, args.semi_manual, args.from_clipboard,
                 args.assistant_context)):
             parser.error("--windows-visual requires Windows Assistant without other modes or source selection")
+        if args.prompt_only and (args.windows_visual == "new" or args.output or args.output_json):
+            parser.error("visual prompt preview requires draft or collect without result outputs")
         if args.windows_visual != "collect" and any((args.output, args.output_json, args.resume_fingerprint,
                                                       args.assistant_enter_sends)):
             parser.error("new/draft cannot submit, resume or export")
@@ -3979,10 +4032,10 @@ def main() -> int:
         )
     if args.max_wait_seconds is None:
         args.max_wait_seconds = 180 if args.legacy_smart_summary else args.global_budget_seconds
-    if args.resume_fingerprint:
+    if args.resume_fingerprint is not None:
         import re
 
-        if not re.fullmatch(r"PRAS-\d{8}-\d{6}-\d{4}", args.resume_fingerprint):
+        if not re.fullmatch(r"PRAS-[0-9]{8}-[0-9]{6}-[0-9]{4}", args.resume_fingerprint):
             parser.error("--resume-fingerprint requires a valid PRAS run marker")
         if any((args.entry_only, args.probe_only, args.prompt_only, args.semi_manual, args.manual_input,
                 args.legacy_smart_summary, args.prompt_file, args.from_clipboard)):

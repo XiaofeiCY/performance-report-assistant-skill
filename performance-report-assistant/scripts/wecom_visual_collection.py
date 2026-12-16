@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
 from wecom_assistant import (
     AssistantError, AssistantPending, BUSY, COPY, INTERACTIVE_ROLES, NEW_CHAT,
-    PROMPT_MARKER, inside, label, marked_result, new_chat_controls, same_window,
+    PROMPT_MARKER, end_marker, inside, label, marked_result, new_chat_controls, verified_foreground,
 )
-from wecom_assistant_desktop import overlap_area, visual_composer_boxes
+from wecom_assistant_desktop import VISIBLE_OVERLAP, overlap_area, visual_composer_boxes
+
+
+class WindowOverlap(AssistantError):
+    """A confirmed overlap is distinct from an unreliable z-order check."""
 
 
 @dataclass(frozen=True)
@@ -18,6 +22,31 @@ class Targets:
     new: tuple
     editor: tuple
     placeholder: tuple
+    writing_area: np.ndarray | None = field(default=None, repr=False, compare=False)
+
+    def verify_against(self, previous):
+        # OCR may round the edges differently between two independently
+        # verified frames. The pixel-derived editor border must stay exact.
+        if self.editor != previous.editor:
+            raise AssistantError("空白输入框边界发生变化")
+        # Three pixels can be more than 20% of a thin text line. A pixel
+        # match across the whole writing area distinguishes OCR rounding
+        # from a real shift. Never apply this exception to the New button.
+        for name, before, after, is_hint in (
+            ("新建会话", previous.new, self.new, False),
+            ("输入框占位提示", previous.placeholder, self.placeholder, True),
+        ):
+            delta = max(abs(a-b) for a, b in zip(before, after))
+            if delta > 3 or not (same_label(before, after) or (is_hint and self.same_hint(previous))):
+                raise AssistantError(f"{name}位置发生变化（最大偏移 {delta} 像素）")
+
+    def same_hint(self, previous):
+        first, second = previous.writing_area, self.writing_area
+        if first is None or second is None or not (second.min(axis=2) < 245).any():
+            return False
+        area = writing_area(self.editor)
+        origin = self.placeholder[0]-area[0], self.placeholder[1]-area[1]
+        return np.array_equal(first, second) or caret_change(first, second, origin) is not None
 
 
 def one(items, description):
@@ -38,12 +67,17 @@ def same_label(first, second):
     return min(areas) > 0 and overlap_area(first, second) >= .8 * max(areas)
 
 
-def verify_empty_interior(image, editor, placeholder):
-    """Inspect only the writing area. A placeholder may have a blinking caret."""
+def writing_area(editor):
     x, y, right, bottom = editor
     height = bottom-y
     inset = max(3, height//14)
-    area = (x+inset, y+inset, right-inset, y+height*3//5)
+    return x+inset, y+inset, right-inset, y+height*3//5
+
+
+def verify_empty_interior(image, editor, placeholder):
+    """Inspect only the writing area. A placeholder may have a blinking caret."""
+    area = writing_area(editor)
+    inset = area[0] - editor[0]
     if not inside(area, editor) or not inside(placeholder, area):
         raise AssistantError("无法确认输入框内的占位提示，未输入")
     pixels = np.asarray(image.crop(area).convert("RGB"))
@@ -60,6 +94,7 @@ def verify_empty_interior(image, editor, placeholder):
         max(0,a-area[0]-inset):c-area[0]+inset] = False
     if ink.any():
         raise AssistantError("输入框占位提示外存在其他内容，未输入")
+    return pixels
 
 
 def empty_targets(frame, window, require_blank):
@@ -75,7 +110,7 @@ def empty_targets(frame, window, require_blank):
         raise AssistantError("占位提示不在输入框内")
     if any(box != placeholder and inside(box, editor) for _, box in rows):
         raise AssistantError("输入框内已有其他内容，保留原草稿")
-    verify_empty_interior(frame["image"], local(editor, window), local(placeholder, window))
+    pixels_in_editor = verify_empty_interior(frame["image"], local(editor, window), local(placeholder, window))
     if require_blank:
         # The upper conversation area must be empty. Suggested questions near
         # the bottom of a fresh conversation are not part of this band.
@@ -85,7 +120,7 @@ def empty_targets(frame, window, require_blank):
                 or any(inside(box, band) or (name in BUSY | COPY and box[0] >= editor[0])
                        for name, box in rows)):
             raise AssistantError("新建后仍有历史内容或生成状态，未输入")
-    return Targets(new, editor, placeholder)
+    return Targets(new, editor, placeholder, pixels_in_editor)
 
 
 def caret_change(first, second, hint=None):
@@ -109,10 +144,17 @@ def copy_icons(image, editor):
     import cv2
 
     left, top, right, _ = editor
-    band = max(0, top - image.height // 3)
+    # A short reply can finish high in the conversation. Keep the entire
+    # column above the composer, excluding the window header and sidebar.
+    band = image.height // 12
     pixels = np.asarray(image.convert("RGB"), dtype=np.int16)[band:top, left:right]
     r, g, b = pixels.transpose(2, 0, 1)
-    mask = ((r >= 130) & (r < 210) & (b-r >= 3) & (b-r < 22) & (r <= g) & (g <= b))
+    grey = ((r >= 130) & (r < 210) & (b-r >= 3) & (b-r < 22) & (r <= g) & (g <= b))
+    # The same overlapping squares can remain highlighted after Copy.
+    # Allow blue only for that glyph, never for its four neighbours.
+    blue = ((r >= 32) & (r < 170) & (g >= 115) & (b >= 231) &
+            (g-r >= 30) & (g-r < 100) & (b-g >= 40))
+    mask = grey | blue
     _, _, stats, _ = cv2.connectedComponentsWithStats(mask.astype("uint8"), connectivity=8)
     glyphs = [(int(x), int(y), int(w), int(h)) for x, y, w, h, n in stats[1:]
               if 9 <= w <= 48 and .75*w <= h <= 1.35*w and .1*w*h <= n <= .6*w*h]
@@ -125,6 +167,8 @@ def copy_icons(image, editor):
         if len(group) < 5:
             continue
         row = group[:5]
+        if any(blue[c:c+e, a:a+d].any() for a,c,d,e in row[1:]):
+            continue
         gaps = np.diff([a for a, *_ in row])
         if min(gaps) < 1.8*w or max(gaps) > 2.8*w or np.ptp(gaps) > .25*w:
             continue
@@ -149,26 +193,44 @@ def copy_icons(image, editor):
     return found
 
 
-def end_marker(fingerprint):
-    return "END-" + fingerprint
+def answer_shift(before, after):
+    """Confirm upward movement by matching the overlapping answer, never a fixed control."""
+    import cv2
+
+    if before.size != after.size:
+        return None
+    width, height = before.size
+    if width < 100 or height < 100:
+        return None
+    # Exclude the edges and bottom overlay. The upper part of a scrolled
+    # viewport must have been further down the preceding, verified viewport.
+    strip = (width//12, height//10, width*11//12, height*4//5)
+    previous = np.asarray(before.crop(strip).convert("L"))
+    current = np.asarray(after.crop(strip).convert("L"))[:height//3]
+    if current.std() < 4:
+        return None
+    scores = cv2.matchTemplate(previous, current, cv2.TM_CCOEFF_NORMED)
+    _, score, _, (_, shift) = cv2.minMaxLoc(scores)
+    return shift if score >= .90 else None
 
 
-def answer_action(frame, fingerprint, window):
+def answer_action(frame, fingerprint, window, diagnostics=None):
     """Require the current response marker and a unique, complete copy toolbar."""
     left, top, right, _ = frame["editor"]
     body = [(text, box) for text, box in frame["rows"]
             if left <= box[0] < box[2] <= right and box[3] < top]
-    if any(any(token in text for token in BUSY) for text, _ in body):
-        return None
+    busy = any(any(token in text for token in BUSY) for text, _ in body)
+    markers = [rect for text, rect in body if text == end_marker(fingerprint).casefold()]
     icons = copy_icons(frame["image"], local(frame["editor"], window))
-    if len(icons) != 1:
+    if diagnostics is not None:
+        diagnostics.update(busy=busy, footer_count=len(markers), toolbar_count=len(icons))
+    if busy or len(icons) != 1:
         return None
     x, y = window.box[:2]
     a, b, c, d = icons[0]
     box = a+x, b+y, c+x, d+y
     # A long answer may have scrolled the first line out of view. Require
     # the per-request footer immediately above this row, not a sidebar match.
-    markers = [rect for text, rect in body if text == end_marker(fingerprint).casefold()]
     if len(markers) != 1 or not 0 < box[1]-markers[0][3] < 7*(d-b):
         return None
     if any(markers[0][3] < rect[1] < box[1] - (d-b) for _, rect in body):
@@ -181,14 +243,22 @@ class VisualCollection:
         self.run = run
         self.desktop = run.desktop
         self.window = None
+        self.submission_attempted = False
+        self.wait_reason = None
+        self.wheel_count = 0
+
+    def active_window(self):
+        self.run.check_budget()
+        current = verified_foreground(self.window, self.desktop.foreground(), "大圆交互复核")
+        if label(current.title) not in self.desktop.assistant_titles:
+            raise AssistantError("大圆窗口标题已不符合身份要求")
+        return current
 
     def guard(self):
-        self.run.check_budget()
-        current = self.desktop.foreground()
-        if (current is None or not same_window(current, self.window)
-                or current.box != self.window.box or label(current.title) not in self.desktop.assistant_titles):
-            raise AssistantError("大圆窗口身份、位置或焦点改变")
+        current = self.active_window()
         obstruction = self.desktop._occluded(current)
+        if obstruction == VISIBLE_OVERLAP:
+            raise WindowOverlap(f"大圆遮挡检查失败（{obstruction}）")
         if obstruction:
             raise AssistantError(f"大圆遮挡检查失败（{obstruction}）")
 
@@ -201,6 +271,7 @@ class VisualCollection:
         return image
 
     def page(self, waiting=False):
+        self.wait_reason = None
         self.guard()
         controls = self.run.fresh(self.window)
         if new_chat_controls(self.window, controls) or any(c.role in INTERACTIVE_ROLES for c in controls):
@@ -209,19 +280,48 @@ class VisualCollection:
         ok, reason = self.desktop.visual_assistant_page(self.window, evidence=frame)
         self.guard()
         if not ok:
+            if VISIBLE_OVERLAP in reason:
+                raise WindowOverlap(reason)
+            # A newly submitted page can briefly hide the New Chat label.
+            # Discard that frame entirely. Only wait on the same guarded
+            # foreground window, never interact with an incomplete page.
+            if waiting and reason.startswith("助理标识 1、新建会话 0、"):
+                self.wait_reason = "navigation"
+                return None
             if waiting and reason.startswith("助理标识 1、新建会话 1、") and any(
                 cause in reason for cause in ("缺少边框内工具布局", "缺少占位文字证据", "未发现输入框结构")
             ):
                 # While generating, the arrow may be replaced by a Stop icon.
                 # Never allow a click or scroll on an incompletely verified page.
+                self.wait_reason = "composer"
                 return None
             raise AssistantError(reason)
         return frame
 
+    def answer_frame(self, deadline):
+        """During passive polling only, discard obscured frames and restart stability."""
+        try:
+            return self.page(waiting=True)
+        except WindowOverlap:
+            self.run.trace.log(stage=self.run.stage, event="answer_occluded")
+            until = min(deadline, time.monotonic() + 6)
+            while time.monotonic() < until:
+                time.sleep(.2)
+                try:
+                    self.guard()
+                except WindowOverlap:
+                    continue
+                # Never reuse an earlier OCR decision, even if the overlap is gone.
+                return None
+            raise
+
     def click(self, frame, box):
         # Compare the live target pixels to the pixels behind the OCR decision.
         original = frame["image"].crop(local(box, self.window))
-        if self.region(box).tobytes() != original.tobytes():
+        live = self.region(box)
+        if live.tobytes() != original.tobytes() and not (
+                box == frame.get("placeholder") and
+                caret_change(np.asarray(original), np.asarray(live), (0, 0)) is not None):
             raise AssistantError("点击前目标画面变化")
         self.desktop.move_verified(self.window, box)
         self.guard()
@@ -235,22 +335,22 @@ class VisualCollection:
         self.run.step("新建大圆空白会话")
         first = empty_targets(self.page(), self.window, False)
         frame = self.page()
-        if first != empty_targets(frame, self.window, False):
-            raise AssistantError("新建前入口发生变化")
-        self.click(frame, first.new)
+        confirmed = empty_targets(frame, self.window, False)
+        confirmed.verify_against(first)
+        self.click(frame, confirmed.new)
         time.sleep(.5)
         frame = self.page()
         targets = empty_targets(frame, self.window, True)
-        if not same_label(targets.new, first.new):
+        if not same_label(targets.new, confirmed.new):
             raise AssistantError("新建后导航目标已变化")
         self.run.trace.log(stage=self.run.stage, event="blank_editor_verified")
         if mode == "new":
             return None
         latest = self.page()
-        if empty_targets(latest, self.window, True) != targets:
-            raise AssistantError("聚焦前空白输入框已变化")
-        self.click(latest, targets.placeholder)
-        return targets
+        focus = empty_targets(latest, self.window, True)
+        focus.verify_against(targets)
+        self.click(latest, focus.placeholder)
+        return focus
 
     def focus_proof(self, editor, placeholder=None):
         x, y, right, bottom = editor
@@ -275,9 +375,9 @@ class VisualCollection:
         image = self.region(self.window.box)
         width, height = image.size
         x, y = self.window.box[:2]
-        a, b, c, d = one(visual_composer_boxes(image), "输入框边界")
+        a, b, c, d = one(visual_composer_boxes(image, filled=True), "已粘贴草稿的输入框边界")
         box = (x+round(a*width), y+round(b*height), x+round(c*width), y+round(d*height))
-        if any(abs(box[i]-previous[i]) > 3 for i in (0, 2, 3)):
+        if box[1] > previous[1]+3 or any(abs(box[i]-previous[i]) > 3 for i in (0, 2, 3)):
             raise AssistantError("输入框位置变化")
         return box
 
@@ -324,6 +424,8 @@ class VisualCollection:
         return editor, self.region(editor)
 
     def submit(self, verified, fingerprint):
+        if self.submission_attempted:
+            raise AssistantError("已尝试提交，禁止重复操作")
         editor, baseline = verified
         self.run.step("提交已核对的大圆请求")
         self.focus_proof(editor)
@@ -334,26 +436,47 @@ class VisualCollection:
                 np.asarray(baseline), np.asarray(frame)) is None:
             raise AssistantError("核对后的草稿画面已改变，未提交")
         self.guard()
+        arrow = None
         if self.run.args.assistant_enter_sends:
+            self.submission_attempted = True
             self.desktop.input.press("enter")
         else:
             # Require the enabled blue up-arrow in the verified editor toolbar.
-            box = enabled_arrow(frame, editor)
-            self.desktop.move_verified(self.window, box)
+            arrow = enabled_arrow(frame, editor)
+            self.desktop.move_verified(self.window, arrow)
             self.guard()
-            if enabled_arrow(self.region(editor), editor) != box:
+            if enabled_arrow(self.region(editor), editor) != arrow:
                 raise AssistantError("提交前箭头位置发生变化")
-            self.desktop.verify_pointer(self.window, box)
+            self.desktop.verify_pointer(self.window, arrow)
+            self.submission_attempted = True
             self.desktop.input.click(button="left", delay=0)
+        if arrow:
+            self.leave_button(arrow)
         self.run.trace.log(stage=self.run.stage, event="prompt_submitted", fingerprint=fingerprint)
 
-    def scroll_marked_answer(self, frame, fingerprint):
+    def leave_button(self, button):
+        """End a verified click away from its tooltip. No input at the destination.
+
+        A tooltip can appear immediately after mouse-up and persist until
+        the pointer moves. Check foreground, identity, geometry and actual
+        hit tests for both endpoints. Do not capture or read until guard()
+        has separately verified that the entire window is unobstructed.
+        """
+        left, _, right, bottom = self.active_window().box
+        center = (left + right) // 2
+        self.desktop.verify_pointer(self.window, button)
+        self.desktop.move_verified(self.window, (center-2, bottom-4, center+2, bottom-1))
+
+    def scroll_marked_answer(self, frame, fingerprint, deadline=None):
+        deadline = self.run.deadline if deadline is None else deadline
+        if self.wheel_count >= 96 or time.monotonic() >= deadline:
+            return False
         left, top, right, _ = frame["editor"]
         body = [(text, box) for text, box in frame["rows"] if
                 left <= box[0] < box[2] <= right and box[3] < top]
         marker = fingerprint.casefold()
         anchors = [b for t, b in body if t in {marker, "采集标识：" + marker, "采集标识:" + marker}]
-        if (len(anchors) != 1 or any(t in BUSY or t == end_marker(fingerprint).casefold()
+        if (len(anchors) != 1 or any(any(token in t for token in BUSY) or t == end_marker(fingerprint).casefold()
                                      for t, _ in body)):
             return False
         anchor = anchors[0]
@@ -362,10 +485,37 @@ class VisualCollection:
         # Hover over the verified marker only. Never click for scroll focus.
         if self.region(anchor).tobytes() != frame["image"].crop(local(anchor, self.window)).tobytes():
             return False
+        view = left, self.window.box[1] + frame["image"].height//12, right, top
+        if not inside(anchor, view):
+            return False
+        previous = frame["image"].crop(local(view, self.window))
         self.desktop.move_verified(self.window, anchor)
-        self.guard()
-        self.desktop.verify_pointer(self.window, anchor)
-        self.desktop.input.scroll("down")
+        # The client limits the distance of one wheel event. Keep the
+        # pointer stationary. Every additional notch requires pixel evidence
+        # of continuous motion within this same answer. Never click for focus.
+        reason = "limit"
+        while self.wheel_count < 96 and time.monotonic() < deadline:
+            self.guard()
+            self.desktop.scroll_visual_answer(self.window, anchor)
+            self.wheel_count += 1
+            for pause in (.16, .26):
+                time.sleep(pause)
+                current = self.region(view)
+                if copy_icons(current, (0, current.height, current.width, current.height)):
+                    reason = "toolbar"
+                    break
+                shift = answer_shift(previous, current)
+                if shift:
+                    break
+            if reason == "toolbar":
+                break
+            if not shift:
+                reason = "stationary" if shift == 0 else "unconfirmed_motion"
+                break
+            previous = current
+        self.leave_button(anchor)
+        self.run.trace.log(stage=self.run.stage, event="scroll_stopped",
+                           wheel_count=self.wheel_count, reason=reason)
         return True
 
     def receive(self, fingerprint, prompt):
@@ -376,37 +526,48 @@ class VisualCollection:
         last_state = None
         scrolls = 0
         while time.monotonic() < deadline:
-            self.guard()
-            frame = self.page(waiting=True)
+            frame = self.answer_frame(deadline)
             now = time.monotonic()
             if now >= deadline:
                 break
             if not logged and now-start >= 180:
                 self.run.trace.log(stage=self.run.stage, event="still_waiting", fingerprint=fingerprint)
                 logged = True
-            action = answer_action(frame, fingerprint, self.window) if frame else None
+            counts = {}
+            action = answer_action(frame, fingerprint, self.window, counts) if frame else None
+            if not frame and self.wait_reason:
+                counts["missing"] = self.wait_reason
             state = "answer_verified" if action else "waiting_for_answer" if frame else "waiting_for_editor"
-            if state != last_state:
-                self.run.trace.log(stage=self.run.stage, event=state)
-                last_state = state
-            if (frame and not action and scrolls < 3 and now - start >= self.run.args.stable_seconds
-                    and self.scroll_marked_answer(frame, fingerprint)):
+            if (state, counts) != last_state:
+                self.run.trace.log(stage=self.run.stage, event=state, **counts)
+                last_state = state, counts
+            if (frame and not action and not counts.get("toolbar_count") and scrolls < 3
+                    and now - start >= self.run.args.stable_seconds
+                    and self.scroll_marked_answer(frame, fingerprint, deadline)):
                 scrolls += 1
                 self.run.trace.log(stage=self.run.stage, result_scroll=scrolls)
             if action != previous:
                 previous, since = action, now
             elif action and now-since >= self.run.args.stable_seconds:
-                fresh = self.page()
-                if answer_action(fresh, fingerprint, self.window) != action:
+                fresh = self.answer_frame(deadline)
+                if not fresh or answer_action(fresh, fingerprint, self.window) != action:
                     previous = None
                     continue
                 if time.monotonic() >= deadline:
                     break
                 stamp = self.desktop.clipboard_stamp()
+                self.run.trace.log(stage=self.run.stage, event="copy_target_verified")
                 self.click(fresh, action[0])
+                self.leave_button(action[0])
+                self.run.trace.log(stage=self.run.stage, event="copy_clicked")
 
                 def read():
-                    self.guard()
+                    try:
+                        self.guard()
+                    except WindowOverlap:
+                        # A confirmation toast may cover the window briefly.
+                        # Do not read until clear. Never click Copy again.
+                        return None
                     current = self.desktop.clipboard_stamp()
                     if current == stamp:
                         return None
@@ -423,7 +584,7 @@ class VisualCollection:
                 if result:
                     self.run.trace.log(stage=self.run.stage, fingerprint_match=True, characters=len(result))
                     return result
-                break
+                raise AssistantError("已点击复制，未在无遮挡时确认剪贴板更新，未再次点击")
             time.sleep(min(self.run.args.poll_interval, max(0, deadline - time.monotonic())))
         raise AssistantPending(f"尚未确认带本次标识的回答和唯一复制操作。保留会话，勿重发。标识 {fingerprint}")
 
@@ -431,11 +592,9 @@ class VisualCollection:
         if self.run.args.resume_fingerprint:
             if mode != "collect":
                 raise AssistantError("仅完整模式可续取")
-            self.window = self.desktop.foreground()
-            if self.window is None:
-                raise AssistantError("续取需要原大圆窗口保持前台")
-            self.guard()
-            self.run.trace.log(stage=self.run.stage, event="resume_without_submit", fingerprint=fingerprint)
+            self.run.step("确认原大圆窗口，仅续取")
+            if fingerprint != self.run.args.resume_fingerprint:
+                raise AssistantError("续取标识不一致，未操作页面")
         else:
             if mode not in ("new", "draft", "collect"):
                 raise AssistantError("未知的视觉操作模式")
@@ -448,13 +607,32 @@ class VisualCollection:
             editor = self.draft(targets, prompt)
             if mode == "draft":
                 return None
-            self.submit(editor, fingerprint)
         try:
+            if self.run.args.resume_fingerprint:
+                if getattr(self.run.args, "resume_activate", False):
+                    # Never use open(): no shortcut, sidebar, new conversation or paste.
+                    target = one((w for w in self.desktop.windows()
+                                  if label(w.title) in self.desktop.assistant_titles), "已打开的原大圆窗口")
+                    self.run.check_budget()
+                    self.window = self.desktop.activate(target)
+                else:
+                    self.window = self.desktop.foreground()
+                    if self.window is None:
+                        raise AssistantError("续取需要原大圆窗口保持前台")
+                self.guard()
+                self.run.trace.log(stage=self.run.stage, event="resume_without_submit", fingerprint=fingerprint)
+            else:
+                self.submit(editor, fingerprint)
             return self.receive(fingerprint, prompt)
         except AssistantPending:
             raise
-        except AssistantError as exc:
-            raise AssistantPending(f"{exc}。保留会话，勿重发。标识 {fingerprint}") from exc
+        except (Exception, KeyboardInterrupt) as exc:
+            if not self.submission_attempted and not self.run.args.resume_fingerprint:
+                raise
+            # A driver may fail after dispatch. Treat an uncertain click like
+            # a pending request, even if the normal submission log was never reached.
+            reason = str(exc) if isinstance(exc, AssistantError) else type(exc).__name__
+            raise AssistantPending(f"{reason}。保留会话，勿重发。标识 {fingerprint}") from exc
 
 
 def enabled_arrow(frame, editor):
