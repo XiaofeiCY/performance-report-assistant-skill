@@ -159,6 +159,75 @@ class NavigationRunMixin:
         return run
 
 
+class WindowsForegroundTests(NavigationRunMixin, unittest.TestCase):
+    def test_background_handoff_only_waits_for_the_selected_target(self):
+        for success in (True, False):
+            clock = [0.]
+            desktop = WindowsDesktop.__new__(WindowsDesktop)
+            desktop.user = Mock()
+            desktop.user.SetForegroundWindow.return_value = 0
+            desktop.user.IsIconic.return_value = False
+            desktop.window = Mock(return_value=ASSISTANT)
+            desktop.input = Mock()
+            desktop.activation_deadline = 6.
+            desktop.foreground = Mock(side_effect=lambda: ASSISTANT if success and clock[0] > 2 else MAIN)
+            with patch.object(desktop_api.time, "monotonic", side_effect=lambda: clock[0]), \
+                 patch.object(desktop_api.time, "sleep", side_effect=lambda t: clock.__setitem__(0, clock[0]+t)):
+                if success:
+                    self.assertEqual(desktop.activate(ASSISTANT), ASSISTANT)
+                else:
+                    with self.assertRaisesRegex(AssistantError, "置前超时"):
+                        desktop.activate(ASSISTANT)
+            self.assertLess(clock[0], 6.11)
+            desktop.user.SetForegroundWindow.assert_called_once()
+            self.assertFalse(desktop.input.mock_calls)
+
+    def test_restore_settles_before_binding_controls(self):
+        desktop = WindowsDesktop.__new__(WindowsDesktop)
+        settled = Window(MAIN.key, MAIN.title, (-820, 20, 180, 820))
+        desktop.foreground = Mock(side_effect=[MAIN, settled] + [settled]*6)
+        desktop.user = Mock()
+        clock = [0.]
+        with patch.object(desktop_api.time, "monotonic", side_effect=lambda: clock[0]), \
+             patch.object(desktop_api.time, "sleep", side_effect=lambda t: clock.__setitem__(0, clock[0]+t)):
+            self.assertEqual(desktop.activate(MAIN), settled)
+        self.assertGreaterEqual(clock[0], .33)
+        desktop.user.SetForegroundWindow.assert_not_called()
+
+    def test_activation_never_follows_a_focus_switch(self):
+        for other in (None, ASSISTANT):
+            desktop = WindowsDesktop.__new__(WindowsDesktop)
+            desktop.foreground = Mock(side_effect=[MAIN, other, MAIN])
+            with self.assertRaisesRegex(AssistantError, "置前稳定检查"):
+                desktop.activate(MAIN)
+            self.assertEqual(desktop.foreground.call_count, 2)
+
+    def test_changes_during_control_read_are_distinguished_and_redacted(self):
+        for current, reason in [(None, "失去前台"),
+                                (Window("hidden", "private", MAIN.box), "另一企微窗口"),
+                                (Window(MAIN.key, "private", (1, 0, 1001, 800)), "边界发生变化")]:
+            desktop = FakeDesktop()
+            desktop.foreground = Mock(side_effect=[MAIN, current])
+            with self.assertRaisesRegex(AssistantError, "读取控件后.*" + reason) as caught:
+                self.runner(desktop).fresh(MAIN)
+            self.assertNotIn("private", str(caught.exception))
+            self.assertNotIn("hidden", str(caught.exception))
+            self.assertFalse(desktop.actions)
+
+    def test_ocr_cannot_outlive_window_position(self):
+        desktop = WindowsDesktop.__new__(WindowsDesktop)
+        other = Window(MAIN.key, MAIN.title, (1, 0, 1001, 800))
+        desktop.foreground = Mock(side_effect=[MAIN, MAIN, other])
+        desktop._occluded = Mock(return_value=None)
+        desktop._capture_region = Mock(return_value=Image.new("RGB", (1000, 800), "white"))
+        desktop.ocr = Mock(return_value=([], None))
+        frame = {}
+        with patch.dict(sys.modules, {"rapidocr_onnxruntime": NS(RapidOCR=Mock())}), \
+             self.assertRaisesRegex(AssistantError, "OCR 后.*边界发生变化"):
+            desktop.visual_assistant_page(MAIN, evidence=frame)
+        self.assertEqual(frame, {})
+
+
 class AssistantNavigationTests(NavigationRunMixin, unittest.TestCase):
 
     def test_untitled_mac_popup_has_text_entry_and_one_large_composer(self):
@@ -912,18 +981,43 @@ class VisualPageEvidenceTests(unittest.TestCase):
                "问问大圆输使用技能和机器", "0.8652248841065627")
     PLAIN = Image.new("RGB", (300, 240), (245, 247, 250))
 
-    def verify(self, rows, image):
+    def verify(self, rows, image, *, recheck=None):
         desktop = WindowsDesktop.__new__(WindowsDesktop)
         desktop._display_regions = Mock(return_value=[self.WINDOW.box])
         desktop.require_foreground = Mock()
         desktop.prepare_screen_capture = Mock()
         desktop._occluded = Mock(return_value=False)
-        desktop.ocr = Mock(return_value=(rows, None))
+        desktop.ocr = Mock(side_effect=[(rows, None), (recheck, None), (recheck, None)])
         with (
             patch.dict(sys.modules, {"rapidocr_onnxruntime": NS(RapidOCR=Mock())}),
             patch.object(ImageGrab, "grab", return_value=image),
         ):
             return desktop.visual_assistant_page(self.WINDOW)
+
+    def test_weak_single_navigation_label_needs_strong_matching_read(self):
+        weak = (*self.NEW_CHAT[:2], .72)
+        rows = [self.IDENTITY, weak, self.GARBLED]
+        for recheck, accepted in (([self.NEW_CHAT], True), ([weak], False),
+                                  ([self.IDENTITY], False), ([self.NEW_CHAT]*2, False),
+                                  ([(weak[0], weak[1], float("nan"))], False)):
+            ok, detail = self.verify(rows, composer_image(), recheck=recheck)
+            self.assertEqual(ok, accepted, detail)
+        ok, _ = self.verify(rows+[self.NEW_CHAT], composer_image(), recheck=[self.NEW_CHAT])
+        self.assertFalse(ok)
+
+    def test_dense_answer_navigation_recheck_requires_one_exact_row_at_each_margin(self):
+        desktop = WindowsDesktop.__new__(WindowsDesktop)
+        win = Window(1, "企业微信-智能助理", (0, 0, 960, 877), 1)
+        image = Image.new("RGB", (960, 877), "white")
+        weak = (*self.NEW_CHAT[:2], .7399)
+        for first, accepted in (([weak], True), ([self.IDENTITY], False),
+                                ([weak, weak], False), ([], False),
+                                ([(weak[0], weak[1], float("nan"))], False)):
+            desktop.ocr = Mock(side_effect=[(first, None), ([self.NEW_CHAT], None)])
+            ok = desktop._confirm_navigation_row(image, win, "新建会话", (48,118,100,131))
+            self.assertEqual(ok, accepted)
+            widths = [call.args[0].shape[1] for call in desktop.ocr.call_args_list]
+            self.assertEqual(widths, [174, 180] if accepted else [174])
 
     def test_unique_triple_candidates_still_lack_editor_structure_evidence(self):
         ok, detail = self.verify([self.IDENTITY, self.NEW_CHAT, self.COMPOSER], self.PLAIN)

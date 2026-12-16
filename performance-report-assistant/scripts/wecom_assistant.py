@@ -29,6 +29,10 @@ BUSY = {"停止", "停止生成", "停止回答", "正在生成", "思考中", "
 PROMPT_MARKER = "请在总结结果第一行原样保留采集标识："
 
 
+def end_marker(fingerprint: str) -> str:
+    return "END-" + fingerprint
+
+
 @dataclass(frozen=True)
 class Control:
     path: tuple[int, ...]
@@ -54,6 +58,22 @@ class Window:
 
 def same_window(first: Window, second: Window) -> bool:
     return first.key == second.key
+
+
+def foreground_target(expected: Window, current: Window | None, checkpoint: str) -> Window:
+    """Classify failures without recording titles, process IDs or window handles."""
+    if current is None:
+        raise AssistantError(f"{checkpoint}：企微目标失去前台或无法核实归属")
+    if not same_window(expected, current):
+        raise AssistantError(f"{checkpoint}：前台切换到另一企微窗口")
+    return current
+
+
+def verified_foreground(expected: Window, current: Window | None, checkpoint: str) -> Window:
+    current = foreground_target(expected, current, checkpoint)
+    if expected.box != current.box:
+        raise AssistantError(f"{checkpoint}：同一企微窗口的边界发生变化")
+    return current
 
 
 def unique(controls: list[Control], description: str) -> Control | None:
@@ -196,10 +216,11 @@ class AssistantRun:
 
     def fresh(self, window: Window) -> list[Control]:
         self.check_budget()
-        current = self.desktop.foreground()
-        if current is None or not same_window(window, current) or window.box != current.box:
-            raise AssistantError("目标窗口失去前台或位置发生变化")
-        return self.desktop.controls(current)
+        current = verified_foreground(window, self.desktop.foreground(), "读取控件前")
+        controls = self.desktop.controls(current)
+        self.check_budget()
+        verified_foreground(window, self.desktop.foreground(), "读取控件后")
+        return controls
 
     def wait(self, seconds: float, probe: Any, *, interval: float = 0.2) -> Any:
         deadline = min(self.deadline, time.monotonic() + seconds)
@@ -254,10 +275,11 @@ class AssistantRun:
                            reason="存在原生交互控件或部分目标，无法排除交互风险",
                            **diagnostics)
             return False
-        current = self.desktop.foreground()
-        if current is None or not same_window(window, current) or window.box != current.box:
+        try:
+            verified_foreground(window, self.desktop.foreground(), "视觉验证前")
+        except AssistantError as exc:
             self.trace.log(stage=self.stage, method="assistant_page", status="visual_skipped",
-                           reason="目标窗口未保持前台或位置发生变化", **diagnostics)
+                           reason=str(exc), **diagnostics)
             return False
         verified = self.desktop.visual_assistant_page(window)
         if verified is None:
@@ -293,6 +315,7 @@ class AssistantRun:
         # introduce an overlap that did not exist at the original bounds.
         if self.visual_fail and "遮挡检查未通过" in self.visual_fail:
             raise AssistantError(self.visual_fail)
+        verified_foreground(window, self.desktop.foreground(), "放大大圆前")
         target = self.enlarge(window, "assistant")
 
         def verified() -> Window | None:
@@ -330,7 +353,7 @@ class AssistantRun:
             current = self.desktop.foreground()
             if current is None:
                 raise AssistantError("企微授权窗口失去前台")
-            controls = self.desktop.controls(current)
+            controls = self.fresh(current)
             if self.assistant_page(current, controls):
                 return current
             # Some versions focus the new window before its controls are rendered.

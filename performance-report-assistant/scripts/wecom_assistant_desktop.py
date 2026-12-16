@@ -11,7 +11,7 @@ from typing import Any
 
 from wecom_assistant import (
     ASSISTANT_LABELS, NEW_CHAT, AssistantError, Control, Window, inside, label,
-    same_window, unique,
+    foreground_target, same_window, unique, verified_foreground,
 )
 
 
@@ -49,6 +49,7 @@ VISUAL_CONFIDENCE = 0.75
 # Hidden windows also appear in the Z chain. Bound work independently of
 # cycle detection, and never accept a partially checked chain.
 OCCLUSION_SCAN_LIMIT = 2048
+VISIBLE_OVERLAP = "上方可见窗口矩形相交"
 COMPOSER_BORDER = (230, 231, 232)
 
 
@@ -104,13 +105,13 @@ def _edge_column(mask: Any, expected: int, top: int, bottom: int, side: str) -> 
     return min(matched) if side == "left" else max(matched)
 
 
-def visual_composer_boxes(image: Any) -> list[tuple[float, float, float, float]]:
+def visual_composer_boxes(image: Any, *, filled: bool = False) -> list[tuple[float, float, float, float]]:
     """Detect bordered white boxes in the bottom half of the capture.
 
     A box needs horizontal border rows spanning at least 35% of the capture
     width, matching vertical border edges, and a white interior. Relative
-    bounds (fractions of the capture) are returned; no absolute coordinates
-    are assumed.
+    bounds (fractions of the capture) are returned. Only a previously verified
+    editor after paste can use the denser text layout.
     """
     import numpy
 
@@ -137,9 +138,15 @@ def visual_composer_boxes(image: Any) -> list[tuple[float, float, float, float]]
             interior = array[top + 2:bottom - 2, left + 2:right - 2]
             if interior.size == 0:
                 continue
-            white = (numpy.abs(interior - 255).sum(axis=2) <= 12).mean()
+            paper = numpy.abs(interior - 255).sum(axis=2) <= 12
+            white = paper.mean()
             if white < 0.85:
-                continue
+                # A full Chinese prompt covers more pixels than a short test.
+                # Keep the border, white side padding and inter-line gaps.
+                if not filled or white < .60 or min(paper[:, :5].mean(), paper[:, -5:].mean()) < .95:
+                    continue
+                if (paper.mean(axis=1) >= .98).mean() < .15:
+                    continue
             boxes.append((left / width, top / height, right / width, bottom / height))
     return boxes
 
@@ -291,10 +298,8 @@ class Desktop:
         """Read-only OCR page verification; None means unsupported on this platform."""
         return None
 
-    def require_foreground(self, expected: Window) -> None:
-        current = self.foreground()
-        if current is None or not same_window(expected, current) or expected.box != current.box:
-            raise AssistantError("企微目标窗口失去前台或位置发生变化")
+    def require_foreground(self, expected: Window, checkpoint: str = "操作前复核") -> None:
+        verified_foreground(expected, self.foreground(), checkpoint)
 
     def settled_window(self, original: Window) -> Window:
         previous = original.box
@@ -856,20 +861,59 @@ class WindowsDesktop(Desktop):
     def foreground(self) -> Window | None:
         return self.window(self.user.GetForegroundWindow())
 
+    def prepare_visual(self) -> None:
+        """Load local OCR before activation so the first frame is not held during model setup."""
+        from rapidocr_onnxruntime import RapidOCR
+
+        if self.ocr is None:
+            self.ocr = RapidOCR()
+
+    def _settle_activation(self, target: Window) -> Window:
+        """Wait out a possible restore animation before binding any controls or pixels."""
+        stable_since = time.monotonic()
+        until = min(stable_since + 1.6, getattr(self, "activation_deadline", float("inf")))
+        while time.monotonic() < until:
+            time.sleep(.08)
+            current = foreground_target(target, self.foreground(), "置前稳定检查")
+            if label(current.title) != label(target.title):
+                raise AssistantError("置前期间企微目标窗口标题变化")
+            now = time.monotonic()
+            left, top, right, bottom = current.box
+            if current.box != target.box:
+                target, stable_since = current, now
+            elif now - stable_since >= .25 and left < right and top < bottom:
+                return current
+        raise AssistantError("置前后企微窗口边界未稳定，未进行页面操作")
+
     def activate(self, window: Window) -> Window:
         current = self.foreground()
         if current is not None and same_window(window, current):
-            return current
+            return self._settle_activation(current)
         hwnd = window.native
+        # Revalidate ownership after UIA enumeration, before requesting activation.
+        target = self.window(hwnd)
+        if target is None or not same_window(window, target) or label(target.title) != label(window.title):
+            raise AssistantError("准备置前时企微目标窗口已变化")
         if self.user.IsIconic(hwnd):
             self.user.ShowWindow(hwnd, 9)  # SW_RESTORE
-        self.user.SetForegroundWindow(hwnd)
-        for _ in range(10):
+        requested = self.user.SetForegroundWindow(hwnd)
+        # Windows can deny a background process a foreground switch. Allow a
+        # supervised handoff only at entry. Never send input, take screenshots
+        # or re-activate while waiting. A later loss of focus always aborts.
+        start = time.monotonic()
+        deadline = min(start + 15, getattr(self, "activation_deadline", float("inf")))
+        name = "大圆" if label(target.title) in self.assistant_titles else "企微主"
+        notified = False
+        while time.monotonic() < deadline:
             current = self.foreground()
             if current is not None and same_window(window, current):
-                return current
+                return self._settle_activation(current)
+            if not notified and time.monotonic() - start >= 1:
+                print(f"企微：等待指定的{name}窗口置前。请切换到该窗口后停止操作。", flush=True)
+                notified = True
             time.sleep(0.1)
-        raise AssistantError("无法将指定的企微窗口置前")
+        detail = "系统未接受置前请求" if not requested else "未取得指定窗口焦点"
+        raise AssistantError(f"等待{name}窗口置前超时（{detail}），未操作页面")
 
     def enlarge(self, window: Window) -> Window:
         self.require_foreground(window)
@@ -993,9 +1037,35 @@ class WindowsDesktop(Desktop):
                     return "上方窗口矩形读取失败"
                 if (rect.left < right and rect.right > left
                         and rect.top < bottom and rect.bottom > top):
-                    return "上方可见窗口矩形相交"
+                    return VISIBLE_OVERLAP
             above = self.user.GetWindow(above, 3)
         return None
+
+    def _confirm_navigation_row(self, image, window, name, box) -> bool:
+        """Re-read just one weak but exact label on the same frame, never a guessed point."""
+        import numpy
+        from PIL import ImageOps
+
+        x, y = window.box[:2]
+        a, b, c, d = box
+        # Line detection on a dense answer may clip an antialiased edge.
+        # Only an exact, single but weak re-read permits one wider margin.
+        # Never retry conflicting text, invalid confidence or multiple rows.
+        for padding in sorted({max(2, round((d-b)/n)) for n in (4, 3)}):
+            region = a-x-padding, b-y-padding, c-x+padding, d-y+padding
+            if not inside(region, (0, 0, image.width//5, image.height//3)):
+                return False
+            row = ImageOps.autocontrast(image.crop(region).convert("L")).convert("RGB")
+            rows, _ = self.ocr(numpy.asarray(row.resize((row.width*3, row.height*3))))
+            if not rows or len(rows) != 1:
+                return False
+            _, text, confidence = rows[0]
+            value = confidence_value(confidence)
+            if label(text) != name or value is None:
+                return False
+            if value >= VISUAL_CONFIDENCE:
+                return True
+        return False
 
     def visual_assistant_page(self, window: Window, *, evidence=None) -> tuple[bool, str] | None:
         """OCR page verification used only when UIA exposes no usable controls.
@@ -1011,11 +1081,10 @@ class WindowsDesktop(Desktop):
         occlusion, or ambiguity.
         """
         try:
-            from PIL import ImageGrab
-            from rapidocr_onnxruntime import RapidOCR
+            self.prepare_visual()
         except ImportError:
             return False, "缺少视觉验证依赖"
-        self.require_foreground(window)
+        self.require_foreground(window, "大圆截图前")
         self.prepare_screen_capture()
         left, top, right, bottom = window.box
         width, height = right - left, bottom - top
@@ -1028,14 +1097,12 @@ class WindowsDesktop(Desktop):
             image = self._capture_region(window.box)
         except AssistantError as exc:
             return False, str(exc)
-        self.require_foreground(window)
-        if self.ocr is None:
-            self.ocr = RapidOCR()
+        self.require_foreground(window, "大圆截图后")
         import numpy
 
         enlarged = image.convert("RGB").resize((image.width * 3, image.height * 3))
         rows, _ = self.ocr(numpy.asarray(enlarged))
-        self.require_foreground(window)
+        self.require_foreground(window, "大圆 OCR 后")
         obstruction = self._occluded(window)
         if obstruction:
             return False, f"识别后遮挡检查未通过（{obstruction}），结果作废"
@@ -1043,6 +1110,7 @@ class WindowsDesktop(Desktop):
         scale_y = height / (image.height * 3)
         candidates = []
         unusable_conflicts = []
+        weak_navigation = []
         for points, text, confidence in rows or ():
             score = confidence_value(confidence)
             xs = [point[0] for point in points]
@@ -1058,10 +1126,24 @@ class WindowsDesktop(Desktop):
                     unusable_conflicts.append((label(text), candidate))
                 continue
             if score < VISUAL_CONFIDENCE:
+                if label(text) in NEW_CHAT and visual_anchor_relevant(label(text), candidate, window.box):
+                    weak_navigation.append((label(text), candidate))
                 continue
             candidates.append((label(text), candidate))
         identity, new_chat, composer = visual_assistant_anchors(
             candidates, (left, top, right, bottom))
+        if weak_navigation and (new_chat or len(weak_navigation) > 1):
+            return False, "新建会话存在多个候选，无法确认唯一目标"
+        if identity == 1 and not new_chat and weak_navigation and not unusable_conflicts:
+            row = weak_navigation[0]
+            confirmed = self._confirm_navigation_row(image, window, *row)
+            self.require_foreground(window, "导航行复核后")
+            obstruction = self._occluded(window)
+            if obstruction:
+                return False, f"导航行复核后遮挡检查未通过（{obstruction}），结果作废"
+            if confirmed:
+                candidates.append(row)
+                new_chat = 1
         counts = f"助理标识 {identity}、新建会话 {new_chat}、输入区 {composer}"
         if identity != 1 or new_chat != 1:
             return False, counts
@@ -1157,6 +1239,14 @@ class WindowsDesktop(Desktop):
             raise AssistantError("实际鼠标落点偏离目标，已取消点击")
         if self.user.GetAncestor(self.user.WindowFromPoint(pos), 2) != window.native:
             raise AssistantError("点击前目标坐标被其他窗口遮挡")
+
+    def scroll_visual_answer(self, window: Window, anchor: tuple[int, int, int, int]) -> None:
+        """One notch without clicking or moving off the verified wheel position."""
+        if any(self.user.GetAsyncKeyState(key) & 0x8000 for key in
+               (0x01, 0x02, 0x04, 0x10, 0x11, 0x12, 0x5B, 0x5C)):
+            raise AssistantError("鼠标按键或修饰键仍按下，未滚动回答")
+        self.verify_pointer(window, anchor)
+        self.input.scroll("down")
 
     def click(self, window: Window, control: Control) -> None:
         self.move_verified(window, control.box)
