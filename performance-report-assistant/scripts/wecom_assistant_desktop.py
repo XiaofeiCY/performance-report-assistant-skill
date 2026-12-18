@@ -814,36 +814,44 @@ class WindowsDesktop(Desktop):
             set_dpi(ctypes.c_void_p(-4))
         self.input.auto_capture_devices()
 
-    def owned_pid(self, hwnd: int) -> int | None:
+    def _window_owner(self, hwnd: int) -> tuple[int | None, str]:
+        unknown = "无法核实窗口进程归属"
         pid = wintypes.DWORD()
         self.user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         if not pid.value:
-            return None
+            return None, unknown
         handle = self.kernel.OpenProcess(0x1000, False, pid.value)
         if not handle:
-            return None
+            return None, unknown
         try:
             buf = ctypes.create_unicode_buffer(1024)
             size = wintypes.DWORD(len(buf))
-            if (self.kernel.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size))
-                    and Path(buf.value).name.casefold() in {"wxwork.exe", "wecom.exe"}):
-                return pid.value
+            if not self.kernel.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)) or not buf.value:
+                return None, unknown
+            if Path(buf.value).name.casefold() not in {"wxwork.exe", "wecom.exe"}:
+                return None, "前台切换到非企微进程"
+            return pid.value, ""
         finally:
             self.kernel.CloseHandle(handle)
-        return None
 
-    def window(self, hwnd: int) -> Window | None:
-        if not hwnd or not self.user.IsWindowVisible(hwnd):
-            return None
-        pid = self.owned_pid(hwnd)
+    def _inspect_window(self, hwnd: int) -> tuple[Window | None, str]:
+        """Classify a single observation without logging any window identifiers."""
+        if not hwnd:
+            return None, "没有前台窗口句柄"
+        if not self.user.IsWindowVisible(hwnd):
+            return None, "前台窗口不可见"
+        pid, reason = self._window_owner(hwnd)
         if pid is None:
-            return None
+            return None, reason
         rect = wintypes.RECT()
         if not self.user.GetWindowRect(hwnd, ctypes.byref(rect)):
-            return None
+            return None, "无法读取前台窗口边界"
         title = ctypes.create_unicode_buffer(256)
         self.user.GetWindowTextW(hwnd, title, len(title))
-        return Window((hwnd, pid), title.value, (rect.left, rect.top, rect.right, rect.bottom), hwnd)
+        return Window((hwnd, pid), title.value, (rect.left, rect.top, rect.right, rect.bottom), hwnd), ""
+
+    def window(self, hwnd: int) -> Window | None:
+        return self._inspect_window(hwnd)[0]
 
     def windows(self) -> list[Window]:
         found = []
@@ -855,11 +863,60 @@ class WindowsDesktop(Desktop):
                 found.append(window)
             return True
 
-        self.user.EnumWindows(visit, 0)
+        if not self.user.EnumWindows(visit, 0):
+            raise AssistantError("无法枚举企微窗口，未确认唯一目标")
         return found
 
     def foreground(self) -> Window | None:
         return self.window(self.user.GetForegroundWindow())
+
+    def wait_for_popup(self, main: Window, deadline: float) -> tuple[Window | None, int]:
+        """Observe the main-to-Assistant handoff. Never focus, read UIA, capture or type here."""
+        candidate = None
+        stable_since = 0.
+        empty_reads = 0
+        while time.monotonic() < deadline:
+            hwnd = self.user.GetForegroundWindow()
+            current, reason = self._inspect_window(hwnd)
+            now = time.monotonic()
+            if current is None:
+                # Only a raw NULL before a candidate appears is a possible activation gap.
+                if hwnd or candidate is not None:
+                    raise AssistantError(f"大圆唤起期间前台校验失败（{reason}）")
+                empty_reads += 1
+            elif same_window(current, main):
+                if candidate is not None:
+                    raise AssistantError("大圆出现后前台又切回企微主窗口")
+                if current.box != main.box or label(current.title) != label(main.title):
+                    raise AssistantError("大圆唤起期间企微主窗口标题或边界变化")
+            else:
+                if label(current.title) not in self.assistant_titles:
+                    raise AssistantError("大圆唤起期间前台切换到其他企微窗口")
+                if candidate is not None and (not same_window(candidate, current)
+                                              or label(current.title) != label(candidate.title)):
+                    raise AssistantError("唤起期间大圆候选窗口身份发生变化")
+                if candidate is None or candidate.box != current.box:
+                    candidate, stable_since = current, now
+                left, top, right, bottom = current.box
+                if now - stable_since >= .25 and left < right and top < bottom:
+                    matches = [w for w in self.windows() if label(w.title) in self.assistant_titles]
+                    if len(matches) != 1 or matches[0] != current:
+                        raise AssistantError("未能确认唯一且稳定的大圆前台窗口")
+                    if time.monotonic() >= deadline:
+                        break
+                    return current, empty_reads
+            time.sleep(min(.08, max(0., deadline - time.monotonic())))
+
+        if candidate is not None:
+            raise AssistantError("等待大圆窗口边界稳定超时")
+        if empty_reads:
+            raise AssistantError("唤起时曾无前台窗口句柄，等待大圆置前超时")
+        # Only a continuously unchanged main window can reach sidebar fallback.
+        if any(label(w.title) in self.assistant_titles for w in self.windows()):
+            raise AssistantError("检测到大圆窗口但未确认其置前，停止侧栏回退")
+        if self.foreground() != main:
+            raise AssistantError("回退前未能确认原企微主窗口")
+        return None, 0
 
     def prepare_visual(self) -> None:
         """Load local OCR before activation so the first frame is not held during model setup."""

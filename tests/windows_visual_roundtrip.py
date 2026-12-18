@@ -2,13 +2,15 @@
 
 Run from the checkout with Python 3.11+ and Windows OCR dependencies.
 Optionally pass a local skill directory to verify an installed copy.
-Use --long-answer to require verified scrolling through multiple viewports.
+Use --long-answer to verify scrolling and the Markdown marker heading in copied text.
+Use --from-shortcut to open the second-display Assistant across a NULL foreground gap.
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
 import io
+import itertools
 import sys
 import tempfile
 from pathlib import Path
@@ -60,6 +62,8 @@ def paint(state, prompt="", *, scroll=None):
         lines = (LONG_ANSWER if scroll is not None else ANSWER).splitlines()
         column = Image.new("RGB", (651, 1600), (245, 247, 250))
         ink_draw = ImageDraw.Draw(column)
+        if scroll is not None:
+            ink_draw.text((17, 184), "采集标识", font=nav, fill="#252627")
         for i, text in enumerate(lines):
             ink_draw.text((17, 224+i*36), text, font=font, fill="#252627")
         toolbar = 390 + (len(lines)-4)*36
@@ -91,7 +95,8 @@ class Fixture:
         self.prompt = ""
         self.pointer = None
         self.offset = 0 if long_answer else None
-        self.answer = LONG_ANSWER if long_answer else ANSWER
+        # The rendered heading and copied Markdown differ on actual long answers.
+        self.answer = "## 采集标识\n\n" + LONG_ANSWER if long_answer else ANSWER
         self.copy_y = 678 if long_answer else 390
 
     def local(self, box):
@@ -162,7 +167,7 @@ class Fixture:
             raise AssertionError((self.state, x, y))
 
 
-def replay(skill, long_answer=False):
+def replay(skill, long_answer=False, from_shortcut=False):
     sys.path.insert(0, str(skill / "scripts"))
     import collect_wecom_smart_summary as cli
     import wecom_assistant
@@ -193,6 +198,23 @@ def replay(skill, long_answer=False):
     desktop.write_draft_clipboard = fixture.copy
     desktop.input = SimpleNamespace(hold_key=lambda key: contextlib.nullcontext(),
                                     press=fixture.key, click=fixture.click)
+    if from_shortcut:
+        main = wecom_assistant.Window((2, 1), "企业微信", (20, 50, 1100, 950), 2)
+        desktop.shortcut_name = "shift-alt-d"
+        desktop.windows = lambda: [main, window] if fixture.events else [main]
+        desktop.foreground = lambda: window if fixture.events else main
+        desktop.user.GetForegroundWindow.side_effect = itertools.chain([None, None], itertools.repeat(1))
+        inspect = desktop._inspect_window
+        desktop._inspect_window = lambda hwnd: (window, "") if hwnd == 1 else inspect(hwnd)
+
+        def press(key):
+            if key == "d":
+                assert not fixture.events
+                fixture.events.append("shortcut")
+            else:
+                fixture.key(key)
+
+        desktop.input.press = press
     with tempfile.TemporaryDirectory() as tmp:
         opts = ["collector", "--windows-visual", "collect", "--period", period,
                 "--stable-seconds", "1", "--poll-interval", "1", "--max-wait-seconds", "90",
@@ -205,9 +227,14 @@ def replay(skill, long_answer=False):
             code = cli.main()
         assert code == 0, (code, fixture.events, result.getvalue())
         scrolls = ["wheel"] * 4 if long_answer else []
-        assert fixture.events == ["new", "focus", "v", "a", "c", "right", "submit", *scrolls, "copy"]
+        opening = ["shortcut"] if from_shortcut else []
+        assert fixture.events == [*opening, "new", "focus", "v", "a", "c", "right", "submit", *scrolls, "copy"]
+        if from_shortcut:
+            assert desktop.user.GetForegroundWindow.call_count >= 3
         assert fixture.clip == fixture.answer
-        assert fixture.answer.rsplit("\n", 1)[0] in result.getvalue() and "END-" not in result.getvalue()
+        expected_result = (LONG_ANSWER if long_answer else ANSWER).rsplit("\n", 1)[0]
+        assert expected_result in result.getvalue() and "END-" not in result.getvalue()
+        assert "## 采集标识" not in result.getvalue()
         assert not list(Path(tmp).iterdir()), "Expected automatic cleanup of run diagnostics"
         print("Offline Windows replay passed with real OCR:", fixture.events)
 
@@ -219,5 +246,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("skill", nargs="?", type=Path, default=default)
     parser.add_argument("--long-answer", action="store_true")
+    parser.add_argument("--from-shortcut", action="store_true")
     args = parser.parse_args()
-    replay(args.skill.resolve(), args.long_answer)
+    replay(args.skill.resolve(), args.long_answer, args.from_shortcut)

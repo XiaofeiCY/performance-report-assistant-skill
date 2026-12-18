@@ -89,6 +89,27 @@ class Scenario:
             self.copy(self.response)
 
 
+class AnswerEnvelopeTests(unittest.TestCase):
+    def test_only_a_leading_marker_heading_is_removed(self):
+        expected = FP + "\n示例内容ZX812"
+        for heading in ("采集标识", "采集标识：", "# 采集标识", "## 采集标识", "### 采集标识:"):
+            for separator in ("\n", "\n\n", "\r\n \r\n"):
+                with self.subTest(heading=heading, separator=separator):
+                    text = "\ufeff\n" + heading + separator + ANSWER + "\n"
+                    self.assertEqual(visual.verified_visual_answer(text, FP), expected)
+
+    def test_original_exact_first_line_forms_are_preserved(self):
+        for prefix in ("", "采集标识：", "采集标识: "):
+            self.assertEqual(visual.verified_visual_answer(prefix + ANSWER, FP),
+                             prefix + FP + "\n示例内容ZX812")
+
+    def test_heading_must_be_followed_by_exact_bare_id(self):
+        for prefix in ("## 采集标识\n>", "## 采集标识\n采集标识：",
+                       "## 采集标识\n编号\n", "## 采集标识\n\u200b", "## 采集标识 (旧)\n"):
+            with self.subTest(prefix=prefix), self.assertRaises(AssistantError):
+                visual.verified_visual_answer(prefix + ANSWER, FP)
+
+
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
         self.s = Scenario()
@@ -140,6 +161,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.invoke("draft")[0], 0)
         self.assertEqual(out.getvalue().split("\n", 1)[1].strip(), self.s.draft_text)
         self.assertIn(visual.end_marker(FP), self.s.draft_text)
+        self.assertIn("首行仅写上面的 PRAS 编号", self.s.draft_text)
 
     def test_uncertain_submission_is_pending_with_no_second_attempt(self):
         press = self.s.press
@@ -159,6 +181,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.invoke("new")[0], 0)
         self.assertEqual(self.s.events, [NEW])
         self.s.desktop.clip.copy.assert_not_called()
+        self.s.desktop.clipboard_has_only_plain_text.assert_not_called()
 
     def test_external_recommendations_do_not_change_action_sequence(self):
         for mode in ("new", "draft", "collect"):
@@ -199,6 +222,61 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.s.events.count(COPY_BOX), 1)
         self.assertIn(FP + "\n示例内容ZX812", output)
         self.assertNotIn(visual.end_marker(FP), output)
+
+    def test_markdown_marker_heading_in_new_and_resumed_answer(self):
+        body = "## 示例内容ZX812\n\n| 列 | 值 |\n|---|---|\n| 甲 | 乙 |"
+        for resume in (False, True):
+            with self.subTest(resume=resume):
+                self.s = Scenario()
+                self.s.submitted = resume
+                self.s.response = f"## 采集标识\n\n{FP}\n\n{body}\n\n{visual.end_marker(FP)}".replace("\n", "\r\n")
+                options = ("--resume-fingerprint", FP, "--resume-activate") if resume else ("--assistant-enter-sends",)
+                code, out = self.invoke("collect", *options)
+                self.assertEqual(code, 0, out)
+                self.assertIn(FP + "\n\n" + body, out)
+                self.assertNotIn("## 采集标识", out)
+                self.assertNotIn(visual.end_marker(FP), out)
+                self.assertEqual(self.s.events.count(COPY_BOX), 1)
+                if resume:
+                    self.assertEqual(self.s.events, [COPY_BOX])
+                    self.s.desktop.write_draft_clipboard.assert_not_called()
+                    self.s.desktop.shortcut.assert_not_called()
+                else:
+                    self.assertEqual(self.s.events.count("enter"), 1)
+
+    def test_heading_never_turns_a_substring_or_incomplete_copy_into_evidence(self):
+        other = FP[:-1] + "9"
+        footer = visual.end_marker(FP)
+        prefix = "## 采集标识\n\n"
+        for value in (
+            "前言\n" + prefix + ANSWER, "## 非采集标识\n" + ANSWER, prefix + prefix + ANSWER,
+            prefix + "引用 " + ANSWER, prefix + ANSWER.replace(FP, other, 1),
+            prefix + ANSWER.replace(FP, FP.lower(), 1), prefix + ANSWER.replace(FP, FP+"0", 1),
+            prefix + FP + "\n\n" + footer, prefix + FP + "\n示例内容ZX812",
+            prefix + FP + "\n示例内容ZX812\n" + visual.end_marker(other),
+            prefix + FP + "\n" + ANSWER, prefix + ANSWER + "\n" + footer,
+            prefix + FP + "\n" + other + "\n示例内容ZX812\n" + footer,
+            prefix + ANSWER + "\n额外内容", prefix + PROMPT_MARKER + ANSWER,
+        ):
+            with self.subTest(value=value):
+                self.s = Scenario()
+                self.s.submitted = True
+                self.s.response = value
+                code, out = self.invoke("collect", "--resume-fingerprint", FP)
+                self.assertEqual(code, 75)
+                self.assertNotIn("示例内容ZX812", out)
+                self.assertEqual(self.s.events, [COPY_BOX])
+
+    def test_clipboard_change_during_read_stays_pending(self):
+        self.s.submitted = True
+        def changed():
+            self.s.stamp += 1
+            return ANSWER
+        self.s.desktop.clipboard_text.side_effect = changed
+        code, out = self.invoke("collect", "--resume-fingerprint", FP)
+        self.assertEqual(code, 75)
+        self.assertNotIn("示例内容ZX812", out)
+        self.assertEqual(self.s.events, [COPY_BOX])
 
     def test_arrow_path_submits_once_leaves_hover_and_copies(self):
         arrow = (3294, 913, 3324, 943)
@@ -307,9 +385,24 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(self.s.submitted)
 
     def test_nontext_clipboard_is_preserved(self):
-        self.s.desktop.clipboard_has_only_plain_text.return_value = False
-        self.assertEqual(self.invoke("draft")[0], 1)
-        self.s.desktop.clip.copy.assert_not_called()
+        for mode in ("draft", "collect"):
+            with self.subTest(mode=mode):
+                self.s = Scenario()
+                self.s.desktop.clipboard_has_only_plain_text.return_value = False
+                code, out = self.invoke(mode)
+                self.assertEqual(code, 1)
+                self.assertIn("纯文本", out)
+                self.s.desktop.windows.assert_not_called()
+                self.s.desktop.clipboard_text.assert_not_called()
+                self.s.desktop.write_draft_clipboard.assert_not_called()
+                self.assertFalse(self.s.events)
+
+    def test_nontext_after_preflight_is_still_preserved(self):
+        self.s.desktop.clipboard_has_only_plain_text.side_effect = [True, False]
+        self.assertEqual(self.invoke("collect")[0], 1)
+        self.assertIn(NEW, self.s.events)
+        self.s.desktop.clipboard_text.assert_not_called()
+        self.s.desktop.write_draft_clipboard.assert_not_called()
         self.assertNotIn("v", self.s.events)
 
     def test_no_unverified_enter_on_missing_arrow(self):
@@ -323,6 +416,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertEqual(self.s.events, [COPY_BOX])
         self.s.desktop.activate.assert_not_called()
+        self.s.desktop.clipboard_has_only_plain_text.assert_not_called()
 
     def test_authorized_resume_can_only_activate_one_existing_assistant(self):
         self.s.submitted = True

@@ -228,6 +228,151 @@ class WindowsForegroundTests(NavigationRunMixin, unittest.TestCase):
         self.assertEqual(frame, {})
 
 
+class WindowsOpeningTests(unittest.TestCase):
+    """Run the real entry and Win32 inspection code against a virtual clock and handles."""
+
+    def simulate(self, frames, *, x=40, sidebar=False, budget=15, extra=False, moving=False):
+        clock = [0.]
+        self.events = []
+        self.reads = []
+        self.trace = Mock()
+        main = Window((1, 1001), "企业微信", MAIN.box, 1)
+        popup = Window((2, 1002), "企业微信-智能助理", (x, 20, x+900, 720), 2)
+        other = Window((3, 1003), "私密对话框", MAIN.box, 3)
+        duplicate = Window((4, 1004), popup.title, popup.box, 4)
+        windows = {w.native: w for w in (main, popup, other, duplicate)}
+        d = WindowsDesktop.__new__(WindowsDesktop)
+        d.shortcut_name = "off" if sidebar else "shift-alt-d"
+        d.activate = lambda w: w
+        d.shortcut = lambda w: False if sidebar else self.events.append("shortcut") or True
+        d.click = lambda w, c: self.events.append("sidebar")
+        d.enlarge = Mock(side_effect=AssertionError("unexpected resize"))
+
+        def front():
+            if not self.events:
+                return 1
+            handle = 2 if len(self.events) == 2 else frames[min(len(self.reads), len(frames)-1)]
+            self.reads.append(handle)
+            return handle
+
+        def enumerate_windows():
+            result = [main]
+            if self.reads and self.reads[-1] == 2:
+                result.append(popup)
+            if self.events and extra:
+                result.append(duplicate)
+            return result
+
+        def rect(hwnd, raw):
+            if hwnd == 8:
+                return 0
+            r = raw._obj
+            r.left, r.top, r.right, r.bottom = windows[hwnd].box
+            if moving and hwnd == 2 and len(self.reads) < 4:
+                r.left += 40
+            return 1
+
+        def process(handle, flags, buf, size):
+            buf.value = "private-app.exe" if handle == 1005 else "WXWork.exe"
+            return 1
+
+        d.windows = enumerate_windows
+        d.user = NS(GetForegroundWindow=front, IsWindowVisible=lambda h: h != 6,
+                    GetWindowThreadProcessId=lambda h, p: setattr(p._obj, "value", 1000+h),
+                    GetWindowRect=rect,
+                    GetWindowTextW=lambda h, b, n: setattr(b, "value", windows[h].title))
+        d.kernel = NS(OpenProcess=lambda flags, inherit, pid: 0 if pid == 1007 else pid,
+                      QueryFullProcessImageNameW=process, CloseHandle=Mock())
+        self.page_reads = []
+
+        def controls(w):
+            if self.events:
+                self.page_reads.append((w.native, clock[0]))
+            return [ENTRY] if w == main else []
+
+        d.controls = controls
+        d.visual_assistant_page = Mock(return_value=(True, "测试入口已验证"))
+        self.visual = d.visual_assistant_page
+        with patch.object(desktop_api.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(desktop_api.time, "sleep", side_effect=lambda t: clock.__setitem__(0, clock[0]+t)):
+            run = AssistantRun(d, self.trace, NS(global_budget_seconds=budget))
+            try:
+                self.assertEqual(run.open(), popup)
+            finally:
+                self.elapsed = clock[0]
+
+    def test_gap_to_popup_on_either_display_without_early_reads(self):
+        for x in (40, -1700, 2200):
+            for frames in ([2], [0, 0, 2], [1, 0, 1, 2]):
+                with self.subTest(x=x, frames=frames):
+                    self.simulate(frames, x=x)
+                    self.assertEqual(self.events, ["shortcut"])
+                    self.assertTrue(all(h == 2 and t >= .25 for h, t in self.page_reads))
+                    self.visual.assert_called_once()
+                    self.assertLess(self.elapsed, 4)
+                    log = next(entry.kwargs for entry in self.trace.log.call_args_list
+                               if entry.kwargs.get("method") == "entry_foreground")
+                    self.assertEqual((log["source"], log["status"], log["empty_reads"]),
+                                     ("shortcut", "stable", frames.count(0)))
+
+    def test_moving_popup_must_settle_again_before_controls(self):
+        self.simulate([2], x=-1700, moving=True)
+        self.assertGreaterEqual(self.page_reads[0][1], 3 * .08 + .25)
+        self.visual.assert_called_once()
+
+    def test_focus_loss_after_window_binding_still_stops(self):
+        with self.assertRaisesRegex(AssistantError, "读取控件前.*失去前台"):
+            self.simulate([2] * 5 + [0, 2])
+        self.assertEqual(self.events, ["shortcut"])
+        self.assertFalse(self.page_reads)
+        self.visual.assert_not_called()
+
+    def test_sidebar_uses_the_same_passive_handoff(self):
+        self.simulate([0, 2], x=-1400, sidebar=True)
+        self.assertEqual(self.events, ["sidebar"])
+        self.visual.assert_called_once()
+
+    def test_timeout_stops_without_fallback_or_capture(self):
+        for frames, sidebar, limit in [([0], False, 4), ([0, 1], False, 4),
+                                       ([0], True, 6), ([0], False, .32), ([1, 2], False, .2)]:
+            with self.subTest(frames=frames, limit=limit):
+                with self.assertRaisesRegex(AssistantError, "超时|时间上限"):
+                    self.simulate(frames, sidebar=sidebar, budget=limit if limit < 1 else 15)
+                self.assertAlmostEqual(self.elapsed, limit)
+                self.assertEqual(self.events, ["sidebar" if sidebar else "shortcut"])
+                self.assertFalse(self.page_reads)
+                self.visual.assert_not_called()
+
+    def test_unsafe_foreground_fails_closed_with_redacted_reason(self):
+        for hwnd, message in [(3, "其他企微窗口"), (5, "非企微"), (6, "不可见"),
+                              (7, "无法核实.*归属"), (8, "边界")]:
+            with self.subTest(hwnd=hwnd):
+                with self.assertRaisesRegex(AssistantError, message) as caught:
+                    self.simulate([0, hwnd, 2])
+                self.assertEqual(self.events, ["shortcut"])
+                self.assertEqual(self.reads, [0, hwnd])
+                self.assertFalse(self.page_reads)
+                self.visual.assert_not_called()
+                log = str(self.trace.log.call_args_list) + str(caught.exception)
+                for secret in ("私密对话框", "private-app", "WXWork.exe", str(1000+hwnd)):
+                    self.assertNotIn(secret, log)
+
+    def test_popup_loss_or_conflict_never_follows_another_window(self):
+        for frames, extra in [([2, 0, 2], False), ([2, 1], False), ([2, 4], False),
+                              ([2], True), ([1], True)]:
+            with self.subTest(frames=frames, extra=extra):
+                with self.assertRaises(AssistantError):
+                    self.simulate(frames, extra=extra)
+                self.assertEqual(self.events, ["shortcut"])
+                self.assertFalse(self.page_reads)
+                self.visual.assert_not_called()
+
+    def test_unchanged_main_can_still_fall_back_to_verified_sidebar(self):
+        self.simulate([1])
+        self.assertEqual(self.events, ["shortcut", "sidebar"])
+        self.visual.assert_called_once()
+
+
 class AssistantNavigationTests(NavigationRunMixin, unittest.TestCase):
 
     def test_untitled_mac_popup_has_text_entry_and_one_large_composer(self):

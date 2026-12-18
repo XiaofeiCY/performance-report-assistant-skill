@@ -367,13 +367,36 @@ class AssistantRun:
                     return self.confirm_assistant(current)
             return None
 
+        def await_entry(source: str, seconds: float) -> Window | None:
+            handoff = getattr(self.desktop, "wait_for_popup", None)
+            if handoff is None:
+                return self.wait(seconds, opened) or focused_assistant()
+
+            start = time.monotonic()
+            until = min(start + seconds, self.deadline)
+            try:
+                target, gaps = handoff(main, until)
+                self.check_budget()
+            except AssistantError as exc:
+                self.trace.log(stage=self.stage, method="entry_foreground", source=source,
+                               status="failed", reason=str(exc), elapsed_ms=round((time.monotonic()-start)*1000))
+                raise
+            self.trace.log(stage=self.stage, method="entry_foreground", source=source,
+                           status="stable" if target else "main_unchanged", empty_reads=gaps,
+                           elapsed_ms=round((time.monotonic()-start)*1000))
+            if target is None:
+                return None
+            # Once identified, never rebind to a different foreground during late rendering.
+            def rendered() -> Window | None:
+                return target if self.assistant_page(target, self.fresh(target)) else None
+
+            return self.wait(until - time.monotonic(), rendered) or self.confirm_assistant(target)
+
         self.fresh(main)
         hotkey = self.desktop.shortcut_name
         if self.desktop.shortcut(main):
             self.trace.log(stage=self.stage, method="shortcut", hotkey=hotkey, status="attempted")
-            target = self.wait(4, opened)
-            if target is None:
-                target = focused_assistant()
+            target = await_entry("shortcut", 4)
             if target is not None:
                 self.trace.log(stage=self.stage, method="shortcut", hotkey=hotkey, status="verified")
                 return target
@@ -396,9 +419,7 @@ class AssistantRun:
             raise AssistantError(f"{shortcut_status}，侧栏也没有唯一可验证的入口")
         self.trace.log(stage=self.stage, method="sidebar", status="attempted")
         self.click(main, candidate, find_entry)
-        target = self.wait(6, opened)
-        if target is None:
-            target = focused_assistant()
+        target = await_entry("sidebar", 6)
         if target is None:
             raise AssistantError("点击侧栏后未确认助理页面")
         self.trace.log(stage=self.stage, method="sidebar", status="verified")

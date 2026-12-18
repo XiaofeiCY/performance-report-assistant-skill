@@ -154,6 +154,10 @@ The default desktop route uses Intelligent Assistant (大圆) on macOS or Window
 
 On a Windows client known to expose only static UIA controls, use the explicit visual collection path below after opt-in. The ordinary route stops at visual verification. Preview and execution must use the same period, prompt file (if any) and mode. Only the run markers change. Show the preview and obtain the required supervision and clipboard/submission authorization before the second command.
 
+Before a new Windows visual draft or collection, remind the user to save any clipboard content they need. If it contains an image, files or rich text, ask them to copy a short plain-text string from Notepad first. Never clear their clipboard to bypass the check. Separate displays for WeCom and 大圆 are supported. If entry fails, use the recorded foreground reason and do not assume the shortcut failed or retry without authorization.
+
+Windows visual collection verifies the copied answer even when 大圆 adds a leading `## 采集标识` heading. A verified copy target alone does not prove the clipboard contents passed. If a submitted run exits 75, report the specific failure from its trace, keep the original conversation and use only the authorized resume path below. Do not generate a new request to fix a copy error.
+
 ```powershell
 python -B -X utf8 scripts/collect_wecom_smart_summary.py --windows-visual collect --period "YYYY-MM-DD..YYYY-MM-DD" --prompt-only
 python -u -B -X utf8 scripts/collect_wecom_smart_summary.py --windows-visual collect --period "YYYY-MM-DD..YYYY-MM-DD"

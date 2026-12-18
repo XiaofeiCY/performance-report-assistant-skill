@@ -1,11 +1,32 @@
-# 当前交接快照 · 2026-12-16
+# 当前交接快照 · 2026-12-18
 
 本页只保留当前事实、风险和下一步。后续更新替换对应段落。入口为根目录 `AGENTS.md`，历史实现见本地 Git。切换窗口先运行 `git status --short --branch` 和 `git log -4 --oneline`。
 
 ## 当前工作
 
-- 仓库 `E:\work\performance-report-assistant-skill`，分支 `main`。用户指定 Codex 直接完成 Windows 大圆采集修复、报告预览验证和本机安装。没有待派发的 Claude 任务。
-- 本轮从 `140f205` 起分四批提交到本地，未推送。前三批为 `f92acc0`（窗口与导航校验）、`5cad4dd`（草稿核验、长回答和续取）、`a1c0626`（`tests/windows_visual_roundtrip.py` 离线回放）。第四批更新使用指南和本页验收记录。
+- 仓库 `E:\work\performance-report-assistant-skill`，分支 `main`。本次在 `c2026f6` 基础上合并两项 Windows 大圆修复，覆盖双屏唤起时的前台核验和长回答复制后的标识校验。两项均已完成本机验收，原请求已取回，无待续取请求。
+- 本次交付包含 GitHub `main` 和本机两处安装目录 `~/.claude/skills/performance-report-assistant`、`~/.codex/skills/performance-report-assistant`。核对版本时比较 `git rev-parse HEAD` 与 `git ls-remote origin refs/heads/main`，再对照同一检出的 `performance-report-assistant/` 逐一检查 29 个受版本管理文件的 SHA-256。本机备份在 `tmp/`，不入库。
+- 现场授权仅限当次测试。新采集前确认提示词、用户在场、剪贴板覆盖和单次提交范围。遇退出码 75 保留原会话与标识，只按[采集说明](../performance-report-assistant/references/wecom-smart-summary-collector.md)在获准后续取，禁止自动重发。
+
+## 12 月 18 日 Windows 大圆验收
+
+### 双屏唤起和剪贴板预检
+
+- 旧版在企微主窗口与大圆分屏时出现「企微授权窗口失去前台」。离线复现了首次读取空句柄直接退出的情况。原始诊断无法判定当时的确切原因。
+- 快捷键或侧栏打开大圆时，允许在出现候选之前被动等待短暂的空前台句柄。等待中不读取页面或发送输入。目标须唯一，窗口连续稳定至少 250 毫秒。外部应用、归属未知、窗口歧义或确认后再次失焦仍停止。`entry_foreground` 记录脱敏分类与耗时。
+- 从 Claude 安装目录直接运行 `--entry-only --assistant-hotkey shift-alt-d`，复用已有窗口和快捷键唤起两种入口均通过。保留原双屏布局，快捷键唤起后用 328 毫秒确认稳定，实测未出现空句柄。详见[入口验收记录](tasks/2026-12-18-wecom-assistant-foreground.md)。
+- 新 `draft` 和 `collect` 在窗口操作前预检剪贴板格式，粘贴前再次复核。真机对含 HTML 的剪贴板按预期停止，未覆盖、未提交。准备好纯文本后，固定短句测试经新建、回读、单次提交、等待、复制及首尾标识核对，退出 0。
+
+### 长回答复制与原会话续取
+
+- 一次真实长回答已提交并生成，唯一尾标及工具栏均已确认，点击复制后退出 75。复制文本第一行是 `## 采集标识`，下一非空行才是原编号。旧版在离线新请求和续取中均复现失败。
+- Windows 视觉路径允许开头单个指定标题和分隔空行，随后整行编号必须逐字一致。仍核对剪贴板变化、末行结束标识和非空正文。拒绝前言、错号、重复编号、缺尾和夹带其他请求。新提示词要求第一行只写编号。
+- 从 Claude 安装目录按原周期和原编号使用 `--windows-visual collect --resume-fingerprint <原编号> --resume-activate --stable-seconds 5`。仅置前原会话并滚动 36 格，确认唯一尾标和复制工具栏。进程退出 0，去掉标题和尾标后的完整回答与标准输出逐字相符。未新建、未输入、未重发，未落盘保存正文或截图。
+- 新提示词使用真实 OCR 和模拟桌面回放，未为复测再提交真实请求。真机验收只验证采集行为，不能保证聊天检索完整性或周报事实准确性。
+
+## 12 月 16 日交付基线
+
+- 当日从 `140f205` 起分四批提交。前三批为 `f92acc0`（窗口与导航校验）、`5cad4dd`（草稿核验、长回答和续取）、`a1c0626`（`tests/windows_visual_roundtrip.py` 离线回放）。第四批 `c2026f6` 更新使用指南和本页验收记录。
 - 已同步到 `~/.claude/skills/performance-report-assistant` 和 `~/.codex/skills/performance-report-assistant`，每处均对照仓库复核 29 个文件的 SHA-256。保留两处额外旧文件，初次替换前备份在 `tmp/skill-backup-20261216-102756/`，后续修复前按批次备份在同级时间戳目录，均不入 Git。已从两个安装路径直接运行脚本，未验证新开宿主会话的自然语言触发。
 - 采集规则见 [企微采集说明](../performance-report-assistant/references/wecom-smart-summary-collector.md)。报告访谈和预览见 [SKILL.md](../performance-report-assistant/SKILL.md)。旧报告、测试回答和诊断不进入新周期证据。
 
@@ -13,6 +34,7 @@
 
 | 环境 | 通过的步骤 | 尚未通过或未测 |
 | --- | --- | --- |
+| Windows 本机 Claude 安装目录 | 12 月 18 日直接运行安装版脚本，已打开窗口、快捷键唤起、固定测试词完整采集、真实长回答原会话续取通过 | 未验证 Claude 宿主自然语言触发。新版提示词仅做离线回放 |
 | Windows 本机 | 12 月 16 日 Codex 安装版在同一进程内从新建、回读、一次提交、生成等待、长回答滚动到复制校验全部通过，助手随后使用本次真实材料生成对话内周报预览。另一个真实请求及两次合成测试均已验证按原标识续取 | 没有在 Claude 宿主发起另一次真实请求。实测仅覆盖本机当前企微客户端，未验证其他版本，也不能保证聊天检索完整性 |
 | macOS（12 月 5 日记录） | 快捷键、侧栏、窗口放大和长回答完整采集 | 指定来源、断点恢复真机验证 |
 
@@ -55,12 +77,15 @@ python -B -X utf8 performance-report-assistant/scripts/_validate_copy_fix.py
 python -B performance-report-assistant/scripts/_validate_result_fix.py
 python -B -X utf8 tests/windows_visual_roundtrip.py
 python -B -X utf8 tests/windows_visual_roundtrip.py --long-answer
+python -B -X utf8 tests/windows_visual_roundtrip.py --long-answer --from-shortcut
 git diff --check
 ```
 
-上列七组脚本分别通过 126、45、127、10、19、43、42 项，共 412 项，无失败。旧版 v7 正文 OCR 样本缺失，相关回放跳过，未计入通过数。19 个 Python 文件在内存中编译通过。另有 `tests/windows_visual_roundtrip.py`，使用真实 OCR、模拟桌面和剪贴板，包含粘贴长提示词、单次模拟提交、生成过渡、复制和仅清理本轮诊断。`--long-answer` 在首尾分屏的情况下额外验证四次滚动、一次复制和整段正文一致。测试参数可追加本机 Skill 目录。真实图片回放另需本地样本。
+12 月 18 日上列七组脚本分别通过 134、52、127、10、19、43、42 项，共 427 项，无失败。旧版 v7 正文 OCR 样本缺失，相关回放跳过，未计入通过数。19 个 Python 文件在内存中编译通过。另有 `tests/windows_visual_roundtrip.py`，使用真实 OCR、模拟桌面和剪贴板，包含粘贴长提示词、单次模拟提交、生成过渡、复制和仅清理本轮诊断。`--long-answer` 在首尾分屏的情况下额外验证标题渲染、原始 Markdown 复制、四次滚动、一次复制和整段正文一致。测试参数可追加本机 Skill 目录。真实图片回放另需本地样本。
 
-最终运行代码的短回答回放在 Codex 安装目录通过。跨屏长回答回放在仓库和两个安装目录均通过。模拟时简写的四字占位提示在密集页面置信度为 0.74，按要求拒绝交互。改用接近实际长度的模拟占位提示后测试通过，没有降低程序门槛。
+12 月 18 日最终 Claude 安装版已通过短回答和滚动长回答离线回放。追加 `--long-answer --from-shortcut` 时，模拟主屏企微发出一次快捷键、两次无前台句柄后在副屏发现大圆，使用真实 OCR 完成一次模拟提交、四次滚动和一次复制，整段回答核对通过。
+
+12 月 16 日版本的短回答回放在 Codex 安装目录通过，跨屏长回答回放在仓库和两个安装目录均通过。模拟时简写的四字占位提示在密集页面置信度为 0.74，按要求拒绝交互。改用接近实际长度的模拟占位提示后测试通过，没有降低程序门槛。
 
 仓库及两处安装版还验证了本周日期解析、提示词预览、手动输入、预览不落盘和临时 Excel 模板副本。重新打开后目标值、合并区域、样式、行高列宽、公式及审批栏正确，原件哈希不变。没有导出用户工作报告。
 

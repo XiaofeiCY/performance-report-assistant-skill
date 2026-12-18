@@ -1,6 +1,7 @@
 """Opt-in supervised Windows Assistant interactions. No captured pixels or text are logged."""
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -8,7 +9,7 @@ import numpy as np
 
 from wecom_assistant import (
     AssistantError, AssistantPending, BUSY, COPY, INTERACTIVE_ROLES, NEW_CHAT,
-    PROMPT_MARKER, end_marker, inside, label, marked_result, new_chat_controls, verified_foreground,
+    PROMPT_MARKER, end_marker, inside, label, marker_first, new_chat_controls, verified_foreground,
 )
 from wecom_assistant_desktop import VISIBLE_OVERLAP, overlap_area, visual_composer_boxes
 
@@ -238,6 +239,30 @@ def answer_action(frame, fingerprint, window, diagnostics=None):
     return box, tuple(body)
 
 
+def verified_visual_answer(text: str, fingerprint: str) -> str:
+    """Parse only the envelope of a copied Windows answer. Never search the body for a match."""
+    lines = text.removeprefix("\ufeff").strip().splitlines()
+    if not lines:
+        raise AssistantError("复制结果为空")
+    # WeCom can render a separate heading and include its Markdown in Copy.
+    # Permit just this one label at the very start, then require the exact bare ID.
+    header = 0
+    if re.fullmatch(r"(?:#{1,6}[ \t]+)?采集标识[：:]?", lines[0].strip()):
+        header = next((i for i in range(1, len(lines)) if lines[i].strip()), len(lines))
+        if header == len(lines) or lines[header].strip() != fingerprint:
+            raise AssistantError("采集标识标题后不是本次完整编号")
+    elif not marker_first(lines[0], fingerprint):
+        raise AssistantError("复制结果开头缺少本次精确采集标识")
+    if lines[-1].strip() != end_marker(fingerprint):
+        raise AssistantError("回答最后一行缺少本次精确结束标识")
+    body = lines[header+1:-1]
+    if not any(line.strip() for line in body):
+        raise AssistantError("回答首尾标识之间缺少正文")
+    if any(re.search(r"PRAS-[0-9]{8}-[0-9]{6}-[0-9]{4}", line, re.IGNORECASE) for line in body):
+        raise AssistantError("回答正文含重复或其他请求的采集标识")
+    return "\n".join(lines[header:-1]).rstrip()
+
+
 class VisualCollection:
     def __init__(self, run):
         self.run = run
@@ -381,13 +406,16 @@ class VisualCollection:
             raise AssistantError("输入框位置变化")
         return box
 
+    def require_text_clipboard(self):
+        if not self.desktop.clipboard_has_only_plain_text(allow_history=True):
+            raise AssistantError("剪贴板有非纯文本内容，未覆盖。请先保留所需内容，再从记事本复制一小段纯文本，重新授权后再试")
+
     def draft(self, targets, prompt):
         self.run.step("输入并核对大圆草稿")
         d = self.desktop
         self.focus_proof(targets.editor, targets.placeholder)
         before = d.clipboard_stamp()
-        if not d.clipboard_has_only_plain_text(allow_history=True):
-            raise AssistantError("剪贴板有非纯文本内容，未覆盖")
+        self.require_text_clipboard()
         previous = d.clipboard_text()
         self.guard()
         if d.clipboard_stamp() != before:
@@ -572,13 +600,11 @@ class VisualCollection:
                     if current == stamp:
                         return None
                     text = self.desktop.clipboard_text()
-                    if (current != self.desktop.clipboard_stamp() or not marked_result(text, fingerprint)
-                            or text.strip() == prompt.strip()):
-                        raise AssistantError("复制内容未通过本次精确标识校验")
-                    lines = text.strip().splitlines()
-                    if lines[-1].strip() != end_marker(fingerprint) or not any(t.strip() for t in lines[1:-1]):
-                        raise AssistantError("回答结尾标识不一致或缺少正文")
-                    return "\n".join(lines[:-1]).rstrip()
+                    if current != self.desktop.clipboard_stamp():
+                        raise AssistantError("读取回答时剪贴板再次变化，未采用复制内容")
+                    if prompt and text.strip() == prompt.strip():
+                        raise AssistantError("复制内容与原请求相同，未采用")
+                    return verified_visual_answer(text, fingerprint)
 
                 result = self.run.wait(4, read)
                 if result:
@@ -601,6 +627,10 @@ class VisualCollection:
             if mode != "new" and (not prompt.startswith(PROMPT_MARKER + fingerprint + "\n")
                                    or not prompt.split("\n", 1)[1].strip() or "\x00" in prompt):
                 raise AssistantError("提示词为空或本次标识不匹配")
+            if mode != "new":
+                # Reject rich formats before opening any window. Recheck at paste time.
+                self.run.step("预检剪贴板格式")
+                self.require_text_clipboard()
             targets = self.start(mode)
             if mode == "new":
                 return None

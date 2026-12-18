@@ -31,6 +31,10 @@ python -u -B -X utf8 scripts/collect_wecom_smart_summary.py --windows-visual col
   marked prompt and checks the exact editor text. Selection and copy are limited to
   that verified editor. It leaves the draft unsent. Non-text clipboard data blocks
   the paste. The prior plain text is restored only if the clipboard is still owned.
+  New `draft` and `collect` runs check clipboard formats before opening a window
+  and again before pasting. If the first check fails, preserve the clipboard
+  and ask the user to save anything they need, then copy plain text from Notepad
+  before authorizing another run. Entry, `new` and resume skip this draft check.
   On Windows, Unicode text may include the registered CanIncludeInClipboardHistory
   DWORD. The visual draft path uses pywin32 to set zero for the temporary write
   and restore the original history marker with the prior text. Other registered
@@ -43,6 +47,14 @@ python -u -B -X utf8 scripts/collect_wecom_smart_summary.py --windows-visual col
   unique five-icon toolbar. The collector checks stability, clicks the overlapping
   squares, verifies clipboard change, both markers and a nonempty body, then
   removes the footer from output. The copied answer remains on the clipboard.
+  A Windows answer may start with a separate `采集标识` heading, including the
+  Markdown form `## 采集标识`. Only that single leading heading and blank
+  separator lines may precede the exact standalone ID. The first nonblank line
+  after the heading must match the current ID, including case. The last line
+  must match the current END marker. The body must contain text and no other
+  request marker. Both new and resumed collections apply the same checks.
+  Standard output omits the optional heading and footer but retains the ID
+  and body. The original Markdown stays on the clipboard.
 - An uncertain result returns 75 and a marker. Preserve the conversation.
   With fresh authorization, use `--windows-visual collect --resume-fingerprint <PRAS-ID>`
   with the original period and original conversation in the foreground. Omit
@@ -60,6 +72,18 @@ python -u -B -X utf8 scripts/collect_wecom_smart_summary.py --windows-visual col
 
 The visual path loads OCR before its eight-second countdown. If the initial
 foreground switch is denied, it waits up to 15 seconds for the selected window.
+When the main window opens the Assistant, Windows can temporarily have no
+foreground handle. Only during this transition, before seeing the Assistant,
+the collector polls window metadata without reading controls, taking screenshots
+or sending input. The shortcut and sidebar retain their four- and six-second
+limits, capped by the run budget. A unique Assistant must stay in the foreground
+with stable bounds for at least 250 ms. The main window and Assistant may be on
+different displays. An unverified owner, external app, unexpected dialog or
+lost candidate stops the run. Only an unchanged main window with no gap and
+no visible Assistant allows sidebar fallback. The `entry_foreground` trace
+records the route and timing without window identifiers.
+Use `--entry-only --assistant-hotkey shift-alt-d` under supervision to check this
+client without starting a chat or using the clipboard.
 Loss of focus after acquisition stops the run. A single weak exact New Chat
 label can be rechecked on a contrast-adjusted crop of that same frame. One
 wider margin is allowed only if the first crop still reads exactly that
@@ -105,7 +129,7 @@ Windows entry verification and sidebar OCR use physical desktop coordinates. The
 - Check foreground, geometry and z-order before capture and after OCR. Overlap, unreadable bounds and traversal limits stop verification. Require a heading, unique New Chat target and a unique lower bordered editor with tool icons, send glyph and one placeholder row inside. Text alone cannot identify the editor. Require finite OCR confidence in [0,1] at least 0.75. Invalid scores cannot resolve ambiguity.
 - Keep only redacted control counts, bounded role/geometry/enabled samples, anchor counts and decision reasons. Replay a blank-page image in memory with `_validate_attachment_visual.py`. A visual-only entry grants no interaction by default.
 - When a shortcut and the current sidebar controls do not locate the Assistant, the collector tries to enlarge the main window once, reads its updated geometry, and checks the sidebar controls before OCR. Windows uses the native maximize action. macOS uses the current display's usable area in the existing desktop space. A recognized Assistant popup can receive its own enlargement attempt if the controls are incomplete. Each subsequent click is based on freshly verified control bounds.
-- The Collector starts a new session and checks the prompt marker inside the composer before submitting. It only accepts copied content from the current response, with the exact run marker on the first line. `--assistant-enter-sends` is available for a locally verified Enter-to-send configuration when the text label on the Send control is unavailable.
+- The Collector starts a new session and checks the prompt marker inside the composer before submitting. It only accepts copied content from the current response, with the exact run marker on the first line after any permitted Windows visual heading described above. `--assistant-enter-sends` is available for a locally verified Enter-to-send configuration when the text label on the Send control is unavailable.
 - The date range is supplied in the prompt. Where specific sources are needed, repeat `--assistant-context "<visible source label>"` to require those labels above the composer. This verifies currently selected sources; the current implementation does not operate an unverified source picker. The exact set of messages retrieved by WeCom is not observable from the clipboard marker, so review the returned content before using it as report evidence.
 - `--probe-only` requires an explicit absolute `--screenshot-dir` and inspects local window/control structure without activating a window or sending inputs; it records desensitized control diagnostics (totals, per-role counts, and a bounded deduplicated role/bounds/enabled sample) with its listing scope noted — names, text, and values are never written. `--entry-only` opens and validates the Assistant and exits before entering a prompt. Both retain the per-run diagnostics.
 - Full collection prints the result to stdout by default. Explicit result paths must be absolute. Every live run requires fresh user authorization and active supervision; the state machine runs without interactive questions. Safe failure writes a bounded diagnostic run with the failed stage. macOS shortcut entry, narrow-window enlargement, sidebar entry, separate-window handoff, and uninterrupted full runs with synthetic and real monthly content passed live acceptance. Explicit conversation selection has partial live acceptance. Windows live coverage is listed above.

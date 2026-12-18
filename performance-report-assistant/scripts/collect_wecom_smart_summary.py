@@ -3640,6 +3640,7 @@ def visual_prompt(args: argparse.Namespace, fingerprint: str) -> str:
     if not body or "\x00" in body:
         raise ValueError("提示词正文为空或包含无效字符")
     return (make_fingerprint_instruction(fingerprint) +
+            "\n首行仅写上面的 PRAS 编号，不加标题、标签或格式。正文从下一行开始。" +
             f"\n请在回答最后另起一行，仅写结束标识 {end_marker(fingerprint)}，不要加格式。\n" +
             body)
 
